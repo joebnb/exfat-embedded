@@ -15,6 +15,51 @@ fn block_on_ready<T>(future: impl ::core::future::Future<Output = T>) -> T {
         Poll::Pending => panic!("in-memory AsyncBlockDevice must not pend"),
     }
 }
+
+#[test]
+fn format_with_reused_sector_scratch_matches_batched_format() {
+    struct Mem(::std::vec::Vec<[u8; 512]>);
+    impl AsyncBlockDevice for Mem {
+        type Error = ();
+        fn sector_size(&self) -> usize {
+            512
+        }
+        fn sector_count(&self) -> u64 {
+            self.0.len() as u64
+        }
+        async fn read_sector(&mut self, lba: u64, out: &mut [u8]) -> Result<(), ()> {
+            out.copy_from_slice(&self.0[lba as usize]);
+            Ok(())
+        }
+        async fn write_sector(&mut self, lba: u64, data: &[u8]) -> Result<(), ()> {
+            self.0[lba as usize].copy_from_slice(data);
+            Ok(())
+        }
+        async fn flush(&mut self) -> Result<(), ()> {
+            Ok(())
+        }
+    }
+
+    block_on_ready(async {
+        // Nonzero old media catches formatter paths which omit initialization.
+        let mut single = Mem(::std::vec![[0xa5; 512]; 4097]);
+        let mut batched = Mem(single.0.clone());
+        let mut sector = [0xcc; 512];
+        let mut batch = [0xcc; 4096];
+        format_exfat(&mut single, &mut Scratch::new(&mut sector))
+            .await
+            .unwrap();
+        format_exfat(&mut batched, &mut Scratch::new(&mut batch))
+            .await
+            .unwrap();
+        assert_eq!(single.0, batched.0);
+        // The worker immediately reuses this same internal buffer to mount.
+        FileSystem::mount(single, &mut Scratch::new(&mut sector))
+            .await
+            .unwrap();
+    });
+}
+
 #[test]
 fn mounts_minimal_mbr_exfat() {
     block_on_ready(async {

@@ -89,6 +89,39 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    /// Reset caller-owned storage in place, without a large stack temporary.
+    pub fn reset(&mut self) {
+        self.utf16.fill(0);
+        self.locators.fill(EntryLocator { lba: 0, offset: 0 });
+        let set = &mut self.entry_set;
+        set.secondary_left = 0;
+        set.stream_seen = false;
+        set.name_written = 0;
+        set.expected_checksum = 0;
+        set.checksum = 0;
+        set.ignored = false;
+        let entry = &mut set.entry;
+        entry.is_directory = false;
+        entry.first_cluster = 0;
+        entry.data_length = 0;
+        entry.valid_length = 0;
+        entry.no_fat_chain = false;
+        let timestamp = ExfatTimestamp {
+            date_time: 0,
+            ten_millis: 0,
+            utc_offset: 0x80,
+        };
+        entry.created = timestamp;
+        entry.modified = timestamp;
+        entry.accessed = timestamp;
+        entry.name.fill(0);
+        entry.name_len = 0;
+        entry.primary = EntryLocator { lba: 0, offset: 0 };
+        entry.stream = EntryLocator { lba: 0, offset: 0 };
+        entry.entry_locs.fill(EntryLocator { lba: 0, offset: 0 });
+        entry.entry_count = 0;
+    }
+
     /// Construct an empty reusable workspace.
     pub const fn new() -> Self {
         Self {
@@ -326,4 +359,36 @@ fn checksum_step(mut sum: u16, entry: &[u8], primary: bool) -> u16 {
         }
     }
     sum
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+    #[test]
+    fn reset_clears_reused_decoder_and_restores_unknown_timestamps() {
+        let mut work = Workspace::new();
+        work.utf16.fill(0xffff);
+        work.locators.fill(EntryLocator {
+            lba: 42,
+            offset: 32,
+        });
+        work.entry_set.entry.name.fill(65);
+        work.entry_set.entry.name_len = 255;
+        work.entry_set.entry.created.utc_offset = 0;
+        work.entry_set.secondary_left = 17;
+        work.entry_set.stream_seen = true;
+        work.reset();
+        assert!(work.utf16.iter().all(|&unit| unit == 0));
+        assert!(
+            work.locators
+                .iter()
+                .all(|loc| loc.lba == 0 && loc.offset == 0)
+        );
+        assert_eq!(work.entry_set.secondary_left, 0);
+        assert!(!work.entry_set.stream_seen);
+        assert!(work.entry_set.entry.name_utf16().is_empty());
+        assert_eq!(work.entry_set.entry.created.utc_offset, 0x80);
+        assert_eq!(work.entry_set.entry.modified.utc_offset, 0x80);
+        assert_eq!(work.entry_set.entry.accessed.utc_offset, 0x80);
+    }
 }
