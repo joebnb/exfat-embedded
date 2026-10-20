@@ -309,8 +309,12 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
                 continue;
             }
             let len = utf8_to_utf16(name, &mut workspace.utf16)?;
-            if let Some(entry) = self.find_child(parent, len, scratch, workspace).await? {
-                parent = entry.directory().ok_or(Error::NotDirectory)?;
+            if self.find_child(parent, len, scratch, workspace).await? {
+                parent = workspace
+                    .entry_set
+                    .entry()
+                    .directory()
+                    .ok_or(Error::NotDirectory)?;
                 continue;
             }
             let names = len.div_ceil(15);
@@ -751,16 +755,22 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         };
         loop {
             let wanted_len = utf8_to_utf16(current, &mut workspace.utf16)?;
-            let entry = self
+            if !self
                 .find_child(directory, wanted_len, scratch, workspace)
                 .await?
-                .ok_or(Error::PathNotFound)?;
+            {
+                return Err(Error::PathNotFound);
+            }
+            // Keep the large decoded entry in caller-owned Workspace while
+            // traversing intermediate path components. Only the public
+            // lookup result needs an owned DirectoryEntry copy.
+            let entry = workspace.entry_set.entry();
             match segments.next() {
                 Some(next) => {
                     directory = entry.directory().ok_or(Error::NotDirectory)?;
                     current = next;
                 }
-                None => return Ok(entry),
+                None => return Ok(entry.clone()),
             }
         }
     }
@@ -771,7 +781,7 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         wanted_len: usize,
         scratch: &mut Scratch<'_>,
         workspace: &mut Workspace,
-    ) -> Result<Option<DirectoryEntry>, Error<D::Error>> {
+    ) -> Result<bool, Error<D::Error>> {
         let geometry = self.volume.geometry;
         let size = usize::from(geometry.bytes_per_sector);
         scratch
@@ -789,7 +799,7 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
             let base = geometry.cluster_lba(cluster).ok_or(Error::Corrupt)?;
             for sector in 0..geometry.sectors_per_cluster {
                 if directory.data_length != 0 && remaining == 0 {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 let lba = base + u64::from(sector);
                 self.device
@@ -804,11 +814,11 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
                 for slot in 0..usable / 32 {
                     let offset = slot * 32;
                     if scratch.sector(size)[offset] == 0 {
-                        return Ok(None);
+                        return Ok(false);
                     }
                     let mut raw = [0u8; 32];
                     raw.copy_from_slice(&scratch.sector(size)[offset..offset + 32]);
-                    if let Some(entry) = entries.push(
+                    if entries.push(
                         &raw,
                         EntryLocator {
                             lba,
@@ -817,13 +827,13 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
                     )? {
                         if self
                             .names_match(
-                                entry.name_utf16(),
+                                entries.entry().name_utf16(),
                                 &workspace.utf16[..wanted_len],
                                 scratch,
                             )
                             .await?
                         {
-                            return Ok(Some(entry));
+                            return Ok(true);
                         }
                         // UpCase lookup used the one caller-owned sector
                         // scratch.  Restore the directory sector before its
@@ -839,11 +849,11 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
                 }
             }
             if directory.no_fat_chain {
-                return Ok(None);
+                return Ok(false);
             }
             cluster = self.next_cluster(cluster, scratch).await?;
             if cluster >= 0xffff_fff8 {
-                return Ok(None);
+                return Ok(false);
             }
             if cluster < 2 {
                 return Err(Error::Corrupt);
@@ -1014,9 +1024,7 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
                         lba: cluster_lba + u64::from(sector_in_cluster),
                         offset: (slot * 32) as u16,
                     };
-                    if let Some(parsed) = entry_set.push(entry, locator)?
-                        && !visitor(&parsed)
-                    {
+                    if entry_set.push(entry, locator)? && !visitor(entry_set.entry()) {
                         return Ok(());
                     }
                 }

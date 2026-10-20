@@ -573,7 +573,7 @@ fn entry_set_keeps_each_sector_locator() {
     primary[2..4].copy_from_slice(&checksum.to_le_bytes());
 
     assert!(
-        entries
+        !entries
             .push::<()>(
                 &primary,
                 EntryLocator {
@@ -582,24 +582,24 @@ fn entry_set_keeps_each_sector_locator() {
                 }
             )
             .unwrap()
-            .is_none()
+    );
+    assert!(
+        !entries
+            .push::<()>(&stream, EntryLocator { lba: 91, offset: 0 })
+            .unwrap()
     );
     assert!(
         entries
-            .push::<()>(&stream, EntryLocator { lba: 91, offset: 0 })
+            .push::<()>(
+                &name,
+                EntryLocator {
+                    lba: 91,
+                    offset: 32,
+                },
+            )
             .unwrap()
-            .is_none()
     );
-    let parsed = entries
-        .push::<()>(
-            &name,
-            EntryLocator {
-                lba: 91,
-                offset: 32,
-            },
-        )
-        .unwrap()
-        .unwrap();
+    let parsed = entries.entry();
     assert_eq!(parsed.entry_count, 3);
     assert_eq!(
         parsed.primary,
@@ -622,7 +622,7 @@ fn entry_set_keeps_each_sector_locator() {
     name[2] ^= 1;
     let mut damaged = EntrySet::new();
     assert!(
-        damaged
+        !damaged
             .push::<()>(
                 &primary,
                 EntryLocator {
@@ -631,13 +631,11 @@ fn entry_set_keeps_each_sector_locator() {
                 }
             )
             .unwrap()
-            .is_none()
     );
     assert!(
-        damaged
+        !damaged
             .push::<()>(&stream, EntryLocator { lba: 91, offset: 0 })
             .unwrap()
-            .is_none()
     );
     assert!(matches!(
         damaged.push::<()>(
@@ -788,16 +786,15 @@ fn entry_set_skips_long_extension_sets_without_stopping_directory_scan() {
     primary[1] = 19; // Valid generic maximum range, beyond our fixed metadata storage.
     let mut entries = EntrySet::new();
     assert!(
-        entries
+        !entries
             .push::<()>(&primary, EntryLocator { lba: 7, offset: 0 })
             .unwrap()
-            .is_none()
     );
     let mut benign = [0u8; 32];
     benign[0] = 0xe0; // Vendor Extension: a benign secondary entry.
     for offset in 1..=19 {
         assert!(
-            entries
+            !entries
                 .push::<()>(
                     &benign,
                     EntryLocator {
@@ -806,7 +803,6 @@ fn entry_set_skips_long_extension_sets_without_stopping_directory_scan() {
                     },
                 )
                 .unwrap()
-                .is_none()
         );
     }
 

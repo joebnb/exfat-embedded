@@ -170,6 +170,10 @@ pub(crate) struct EntrySet {
 }
 
 impl EntrySet {
+    pub(crate) fn entry(&self) -> &DirectoryEntry {
+        &self.entry
+    }
+
     pub(crate) const fn new() -> Self {
         Self {
             secondary_left: 0,
@@ -209,11 +213,7 @@ impl EntrySet {
         }
     }
 
-    pub(crate) fn push<E>(
-        &mut self,
-        raw: &[u8],
-        locator: EntryLocator,
-    ) -> Result<Option<DirectoryEntry>, Error<E>> {
+    pub(crate) fn push<E>(&mut self, raw: &[u8], locator: EntryLocator) -> Result<bool, Error<E>> {
         match raw[0] {
             0x85 => {
                 // A new primary before the previous set completed makes both
@@ -227,45 +227,47 @@ impl EntrySet {
                 self.expected_checksum = le_u16(&raw[2..4]);
                 self.checksum = checksum_step(0, raw, true);
                 self.ignored = raw[1] > 18;
-                let mut entry_locs = [EntryLocator { lba: 0, offset: 0 }; 19];
-                entry_locs[0] = locator;
-                self.entry = DirectoryEntry {
-                    is_directory: le_u16(&raw[4..6]) & 0x10 != 0,
-                    first_cluster: 0,
-                    data_length: 0,
-                    valid_length: 0,
-                    no_fat_chain: false,
-                    created: ExfatTimestamp {
-                        date_time: le_u32(&raw[8..12]),
-                        ten_millis: raw[20],
-                        utc_offset: raw[22],
-                    },
-                    modified: ExfatTimestamp {
-                        date_time: le_u32(&raw[12..16]),
-                        ten_millis: raw[21],
-                        utc_offset: raw[23],
-                    },
-                    accessed: ExfatTimestamp {
-                        date_time: le_u32(&raw[16..20]),
-                        ten_millis: 0,
-                        utc_offset: raw[24],
-                    },
-                    name: [0; 255],
-                    name_len: 0,
-                    primary: locator,
-                    stream: locator,
-                    entry_locs,
-                    entry_count: 1,
+                // Workspace is persistent caller-owned storage. Reset its
+                // entry in place: building a DirectoryEntry literal here
+                // created an ~800-byte temporary on the caller's task stack
+                // for every directory entry set (including SD log creation).
+                let entry = &mut self.entry;
+                entry.is_directory = le_u16(&raw[4..6]) & 0x10 != 0;
+                entry.first_cluster = 0;
+                entry.data_length = 0;
+                entry.valid_length = 0;
+                entry.no_fat_chain = false;
+                entry.created = ExfatTimestamp {
+                    date_time: le_u32(&raw[8..12]),
+                    ten_millis: raw[20],
+                    utc_offset: raw[22],
                 };
-                Ok(None)
+                entry.modified = ExfatTimestamp {
+                    date_time: le_u32(&raw[12..16]),
+                    ten_millis: raw[21],
+                    utc_offset: raw[23],
+                };
+                entry.accessed = ExfatTimestamp {
+                    date_time: le_u32(&raw[16..20]),
+                    ten_millis: 0,
+                    utc_offset: raw[24],
+                };
+                entry.name.fill(0);
+                entry.name_len = 0;
+                entry.primary = locator;
+                entry.stream = locator;
+                entry.entry_locs.fill(EntryLocator { lba: 0, offset: 0 });
+                entry.entry_locs[0] = locator;
+                entry.entry_count = 1;
+                Ok(false)
             }
-            _ if self.secondary_left == 0 => Ok(None),
+            _ if self.secondary_left == 0 => Ok(false),
             _ if self.ignored => {
                 self.secondary_left -= 1;
                 if self.secondary_left == 0 {
                     self.ignored = false;
                 }
-                Ok(None)
+                Ok(false)
             }
             0xc0 if !self.stream_seen && self.entry.entry_count == 1 => {
                 if self.entry.entry_count >= 19 {
@@ -293,7 +295,7 @@ impl EntrySet {
                 if self.secondary_left == 0 {
                     self.complete()
                 } else {
-                    Ok(None)
+                    Ok(false)
                 }
             }
             0xc1 if self.stream_seen && self.name_written < self.entry.name_len => {
@@ -315,7 +317,7 @@ impl EntrySet {
                 if self.secondary_left == 0 {
                     self.complete()
                 } else {
-                    Ok(None)
+                    Ok(false)
                 }
             }
             _ => {
@@ -326,19 +328,19 @@ impl EntrySet {
                 // directory scanner at the next primary entry.
                 self.ignored = true;
                 self.secondary_left -= 1;
-                Ok(None)
+                Ok(false)
             }
         }
     }
 
-    fn complete<E>(&self) -> Result<Option<DirectoryEntry>, Error<E>> {
+    fn complete<E>(&self) -> Result<bool, Error<E>> {
         if !self.stream_seen
             || self.name_written < self.entry.name_len
             || self.checksum != self.expected_checksum
         {
             return Err(Error::Corrupt);
         }
-        Ok(Some(self.entry.clone()))
+        Ok(true)
     }
 }
 
