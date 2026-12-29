@@ -1,10 +1,11 @@
 [package]
 name = "exfat-embedded"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Allocation-free, no_std exFAT and FAT32 filesystem primitives"
+description = "Allocation-free no_std exFAT and FAT32 filesystems for embedded devices with async and blocking I/O"
+readme = "README.md"
 repository = "https://github.com/joebnb/exfat-embedded"
 keywords = ["exfat", "fat32", "filesystem", "embedded", "no-std"]
 categories = ["embedded", "no-std", "filesystem"]

@@ -291,13 +291,24 @@ Removal and renaming of mount points are rejected. Rename takes a single
 new component within the original directory. A namespace flush attempts
 both backends and returns the first failure.
 
-## Availability
+## Installation and migration from 0.1
 
-- Source repository: <https://github.com/joebnb/exfat-embedded>
-- Planned crates.io package: <https://crates.io/crates/exfat-embedded>
+See [crates.io](https://crates.io/crates/exfat-embedded) for published
+versions and the [source repository](https://github.com/joebnb/exfat-embedded)
+for development builds. Add the following dependency to your application's
+Cargo.toml to use the 0.2 API.
 
-The crates.io page is the intended publication address for package
-`exfat-embedded`; it will become available after the first `cargo publish`.
+```toml
+[dependencies]
+exfat-embedded = "0.2.0"
+```
+
+When migrating, check code that relies on `File::len()` or `read()` for
+preallocated exFAT files. These now include the logical zero-filled tail.
+Use `valid_len()` and `read_initialized()` for the initialized prefix.
+Mounting now detects FAT32 as well as exFAT. Use `FileSystem::mount_as`
+to require a particular format. Update exhaustive matches on `Error` for
+the additional variants.
 
 ## Motivation
 
