@@ -14,8 +14,15 @@ pub use file::File;
 /// their execution model permits it.
 pub struct FileSystem<D> {
     pub(crate) device: D,
-    pub(crate) volume: Volume,
+    pub(crate) clock: Option<fn() -> Option<crate::RtcTime>>,
+    pub(crate) geometry: crate::Geometry,
+    pub(crate) metadata: Metadata,
     // Discovered only if free space is queried. Keeping this lazy avoids a
     // whole-bitmap scan on the mount path used by the interactive browser.
     pub(crate) free_clusters: Option<u32>,
+}
+
+pub(crate) enum Metadata {
+    ExFat(Volume),
+    Fat32(crate::fat32::Fat32),
 }

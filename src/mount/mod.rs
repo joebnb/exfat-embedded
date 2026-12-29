@@ -1,5 +1,6 @@
 //! Volume mounting and media discovery.
 
+use crate::core::boot::{self, EOC};
 use crate::{AllocationBitmap, AsyncBlockDevice, Error, Geometry, Partition, Scratch, UpCaseTable};
 
 /// Read-only metadata discovered while mounting an exFAT volume.
@@ -11,6 +12,7 @@ pub struct Volume {
     // of a deferred validation failure so non-ASCII operations can reject it
     // instead of consuming a corrupt mapping.
     pub(crate) upcase_valid: bool,
+    pub(crate) usage_unknown: bool,
     pub(crate) label: VolumeLabel,
 }
 
@@ -60,45 +62,29 @@ impl Volume {
         device: &mut D,
         scratch: &mut Scratch<'_>,
     ) -> Result<Self, Error<D::Error>> {
-        let size = checked_sector_size(device.sector_size())?;
-        scratch
-            .require(size)
-            .map_err(|_| Error::InvalidSectorSize)?;
-        device
-            .read_sector(0, scratch.sector(size))
-            .await
-            .map_err(Error::Device)?;
-        let partition = if has_protective_mbr(scratch.sector(size)) {
-            gpt_partition(device, scratch, size).await?
-        } else {
-            mbr_partition(scratch.sector(size))?
-        };
-        if partition.first_lba >= device.sector_count()
-            || partition.sector_count > device.sector_count() - partition.first_lba
-        {
-            return Err(Error::InvalidPartitionTable);
-        }
+        let partition = discover(device, scratch).await?;
+        Self::mount_partition(device, partition, scratch).await
+    }
+
+    pub(crate) async fn mount_partition<D: AsyncBlockDevice>(
+        device: &mut D,
+        partition: Partition,
+        scratch: &mut Scratch<'_>,
+    ) -> Result<Self, Error<D::Error>> {
+        let size = device.sector_size();
         // exFAT keeps a complete backup boot region immediately after the
         // primary one. A torn metadata write may leave the primary's checksum
         // invalid while the backup remains intact; mount from that verified
         // copy rather than treating a recoverable volume as unformatted.
-        let boot_offset = match validate_boot_checksum(device, partition, 0, scratch, size).await {
-            Ok(()) => 0,
-            Err(Error::InvalidBootSector) => {
-                validate_boot_checksum(device, partition, 12, scratch, size).await?;
-                12
-            }
-            Err(error) => return Err(error),
+        let geometry = match read_boot(device, partition, 0, scratch, size).await {
+            Ok(geometry) => geometry,
+            Err(Error::Device(error)) => return Err(Error::Device(error)),
+            Err(primary) => match read_boot(device, partition, 12, scratch, size).await {
+                Ok(geometry) => geometry,
+                Err(Error::Device(error)) => return Err(Error::Device(error)),
+                Err(_) => return Err(primary),
+            },
         };
-        device
-            .read_sector(partition.first_lba + boot_offset, scratch.sector(size))
-            .await
-            .map_err(Error::Device)?;
-        let geometry =
-            parse_boot(partition, scratch.sector(size), size).map_err(|error| match error {
-                Error::Corrupt => Error::BootGeometryCorrupt,
-                error => error,
-            })?;
         let (bitmap, upcase, label) = discover_root_system_entries(device, geometry, scratch)
             .await
             .map_err(|error| match error {
@@ -110,8 +96,8 @@ impl Volume {
         // volume with only that auxiliary metadata damaged can still service
         // ASCII paths (for example, recorder CSV export). Device errors still
         // fail the mount, and any non-ASCII lookup is rejected below.
-        let upcase_valid = match validate_upcase_table(device, geometry, upcase, scratch).await {
-            Ok(()) => true,
+        let upcase_valid = match scan_upcase(device, geometry, upcase, None, scratch).await {
+            Ok(_) => true,
             Err(Error::Device(error)) => return Err(Error::Device(error)),
             Err(_) => false,
         };
@@ -120,18 +106,22 @@ impl Volume {
             bitmap,
             upcase,
             upcase_valid,
+            usage_unknown: false,
             label,
         })
     }
 }
 
-async fn validate_upcase_table<D: AsyncBlockDevice>(
+// Mount verifies the entire table. Later lookups stop at the requested
+// mapping and read each sector at most once, even for fragmented tables.
+pub(crate) async fn scan_upcase<D: AsyncBlockDevice>(
     device: &mut D,
     geometry: Geometry,
     table: UpCaseTable,
+    wanted: Option<u16>,
     scratch: &mut Scratch<'_>,
-) -> Result<(), Error<D::Error>> {
-    if table.first_cluster < 2 || table.byte_length == 0 {
+) -> Result<Option<u16>, Error<D::Error>> {
+    if table.first_cluster < 2 || table.byte_length == 0 || !table.byte_length.is_multiple_of(2) {
         return Err(Error::UpcaseDescriptorInvalid {
             first_cluster: table.first_cluster,
             byte_length: table.byte_length,
@@ -142,6 +132,8 @@ async fn validate_upcase_table<D: AsyncBlockDevice>(
     let mut cluster = table.first_cluster;
     let mut visited = 0u32;
     let mut checksum = 0u32;
+    let mut code = 0u32;
+    let mut run = false;
     while remaining != 0 {
         visited = visited.checked_add(1).ok_or(Error::Corrupt)?;
         if visited > geometry.cluster_count {
@@ -157,8 +149,40 @@ async fn validate_upcase_table<D: AsyncBlockDevice>(
                 .await
                 .map_err(Error::Device)?;
             let count = ::core::cmp::min(remaining, sector_size as u64) as usize;
-            for byte in scratch.sector(sector_size)[..count].iter().copied() {
-                checksum = checksum.rotate_right(1).wrapping_add(u32::from(byte));
+            let bytes = &scratch.sector(sector_size)[..count];
+            if wanted.is_none() {
+                for &byte in bytes {
+                    checksum = checksum.rotate_right(1).wrapping_add(u32::from(byte));
+                }
+            }
+            for word in bytes.chunks_exact(2) {
+                let value = u16::from_le_bytes([word[0], word[1]]);
+                if run {
+                    let end = code + u32::from(value);
+                    if value == 0
+                        || end > 0x10000
+                        || (code <= u32::from(b'z') && end > u32::from(b'a'))
+                    {
+                        return Err(Error::UpcaseTableCorrupt);
+                    }
+                    if wanted.is_some_and(|unit| (code..end).contains(&u32::from(unit))) {
+                        return Ok(wanted);
+                    }
+                    code = end;
+                    run = false;
+                } else if value == 0xffff && code != 0xffff {
+                    run = true;
+                } else {
+                    if code >= 0x10000
+                        || (code < 128 && value != u16::from((code as u8).to_ascii_uppercase()))
+                    {
+                        return Err(Error::UpcaseTableCorrupt);
+                    }
+                    if wanted.map(u32::from) == Some(code) {
+                        return Ok(Some(value));
+                    }
+                    code += 1;
+                }
             }
             remaining -= count as u64;
         }
@@ -183,7 +207,10 @@ async fn validate_upcase_table<D: AsyncBlockDevice>(
             actual: checksum,
         });
     }
-    Ok(())
+    if run || code != 0x10000 {
+        return Err(Error::UpcaseTableCorrupt);
+    }
+    Ok(None)
 }
 
 async fn discover_root_system_entries<D: AsyncBlockDevice>(
@@ -192,17 +219,14 @@ async fn discover_root_system_entries<D: AsyncBlockDevice>(
     scratch: &mut Scratch<'_>,
 ) -> Result<(AllocationBitmap, UpCaseTable, VolumeLabel), Error<D::Error>> {
     let sector_size = usize::from(geometry.bytes_per_sector);
-    // A volume may advertise two FATs while exposing only the allocation
-    // bitmap selected by ActiveFat.  Requiring descriptors for every FAT
-    // rejects such otherwise mountable removable media before the active
-    // bitmap can be used.  Only retain and validate the descriptor selected
-    // by this volume's active FAT.
+    let mut bitmap_ids = 0u8;
+    let mut label_seen = false;
     let mut bitmap = None;
     let mut upcase = None;
     let mut label = VolumeLabel::EMPTY;
     let mut cluster = geometry.root_cluster;
     let mut visited = 0u32;
-    loop {
+    'root: loop {
         visited = visited.checked_add(1).ok_or(Error::Corrupt)?;
         if visited > geometry.cluster_count {
             return Err(Error::Corrupt);
@@ -215,12 +239,7 @@ async fn discover_root_system_entries<D: AsyncBlockDevice>(
                 .map_err(Error::Device)?;
             for entry in scratch.sector(sector_size).chunks_exact(32) {
                 match entry[0] {
-                    0x00 => {
-                        return bitmap
-                            .zip(upcase)
-                            .map(|(b, u)| (b, u, label))
-                            .ok_or(Error::Corrupt);
-                    }
+                    0x00 => break 'root,
                     0x81 => {
                         if entry[1] & !1 != 0 {
                             return Err(Error::Corrupt);
@@ -229,17 +248,21 @@ async fn discover_root_system_entries<D: AsyncBlockDevice>(
                         if identifier >= usize::from(geometry.number_of_fats) {
                             return Err(Error::Corrupt);
                         }
+                        if bitmap_ids & (1 << identifier) != 0 {
+                            return Err(Error::Corrupt);
+                        }
+                        bitmap_ids |= 1 << identifier;
                         if identifier == usize::from(geometry.active_fat) {
-                            if bitmap.is_some() {
-                                return Err(Error::Corrupt);
-                            }
                             bitmap = Some(AllocationBitmap {
                                 first_cluster: le_u32(&entry[20..24]),
                                 byte_length: le_u64(&entry[24..32]),
                             });
                         }
                     }
-                    0x82 if upcase.is_none() => {
+                    0x82 => {
+                        if upcase.is_some() {
+                            return Err(Error::Corrupt);
+                        }
                         upcase = Some(UpCaseTable {
                             checksum: le_u32(&entry[4..8]),
                             first_cluster: le_u32(&entry[20..24]),
@@ -247,7 +270,11 @@ async fn discover_root_system_entries<D: AsyncBlockDevice>(
                         })
                     }
                     0x83 => {
-                        let len = usize::from(entry[1]).min(11);
+                        if label_seen || entry[1] > 11 {
+                            return Err(Error::Corrupt);
+                        }
+                        label_seen = true;
+                        let len = usize::from(entry[1]);
                         let mut units = [0u16; 11];
                         for (index, word) in entry[2..24].chunks_exact(2).take(len).enumerate() {
                             units[index] = u16::from_le_bytes(word.try_into().unwrap());
@@ -265,10 +292,22 @@ async fn discover_root_system_entries<D: AsyncBlockDevice>(
         }
         let (next_cluster, _, _) = next_cluster_on(device, geometry, cluster, scratch).await?;
         cluster = next_cluster;
-        if cluster >= 0xffff_fff8 {
-            return Err(Error::Corrupt);
+        if cluster == EOC {
+            break;
         }
     }
+    let (bitmap, upcase) = bitmap.zip(upcase).ok_or(Error::Corrupt)?;
+    if bitmap_ids != (1 << geometry.number_of_fats) - 1
+        || geometry.cluster_lba(bitmap.first_cluster).is_none()
+        || bitmap.first_cluster == geometry.root_cluster
+        || bitmap.first_cluster == upcase.first_cluster
+        || bitmap.byte_length < u64::from(geometry.cluster_count).div_ceil(8)
+        || bitmap.byte_length
+            > u64::from(geometry.cluster_count) * u64::from(geometry.bytes_per_cluster())
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok((bitmap, upcase, label))
 }
 
 async fn next_cluster_on<D: AsyncBlockDevice>(
@@ -291,37 +330,49 @@ async fn next_cluster_on<D: AsyncBlockDevice>(
     Ok((u32::from_le_bytes(raw), lba, raw))
 }
 
-async fn validate_boot_checksum<D: AsyncBlockDevice>(
+async fn read_boot<D: AsyncBlockDevice>(
     device: &mut D,
     partition: Partition,
     boot_offset: u64,
     scratch: &mut Scratch<'_>,
     sector_size: usize,
-) -> Result<(), Error<D::Error>> {
+) -> Result<Geometry, Error<D::Error>> {
     if partition.sector_count < boot_offset + 12 {
         return Err(Error::InvalidBootSector);
     }
-    let mut checksum = 0u32;
-    for sector_index in 0..11u64 {
+    let start = partition.first_lba + boot_offset;
+    // VolumeFlags and PercentInUse in the backup are stale (§3.1).
+    device
+        .read_sector(partition.first_lba, scratch.sector(sector_size))
+        .await
+        .map_err(Error::Device)?;
+    let active = scratch.sector(sector_size)[106] & 1;
+    if boot_offset != 0 {
         device
-            .read_sector(
-                partition.first_lba + boot_offset + sector_index,
-                scratch.sector(sector_size),
-            )
+            .read_sector(start, scratch.sector(sector_size))
             .await
             .map_err(Error::Device)?;
-        for (offset, byte) in scratch.sector(sector_size).iter().copied().enumerate() {
-            if sector_index == 0 && matches!(offset, 106 | 107 | 112) {
-                continue;
-            }
-            checksum = checksum.rotate_right(1).wrapping_add(u32::from(byte));
+        scratch.sector(sector_size)[106] = active;
+        scratch.sector(sector_size)[112] = 0xff;
+    }
+    // Parse the same bytes we checksum. Do not use the geometry for any
+    // addressing until the entire boot region has been verified.
+    let first = scratch.sector(sector_size);
+    let geometry = parse_boot(partition, first, sector_size);
+    let mut checksum = boot::checksum_sector(0, 0, first);
+    for sector_index in 1..11u64 {
+        device
+            .read_sector(start + sector_index, scratch.sector(sector_size))
+            .await
+            .map_err(Error::Device)?;
+        let bytes = scratch.sector(sector_size);
+        if (1..=8).contains(&sector_index) && bytes[sector_size - 4..] != [0, 0, 0x55, 0xaa] {
+            return Err(Error::InvalidBootSector);
         }
+        checksum = boot::checksum_sector(checksum, sector_index, bytes);
     }
     device
-        .read_sector(
-            partition.first_lba + boot_offset + 11,
-            scratch.sector(sector_size),
-        )
+        .read_sector(start + 11, scratch.sector(sector_size))
         .await
         .map_err(Error::Device)?;
     if scratch
@@ -331,7 +382,10 @@ async fn validate_boot_checksum<D: AsyncBlockDevice>(
     {
         return Err(Error::InvalidBootSector);
     }
-    Ok(())
+    geometry.map_err(|error| match error {
+        Error::Corrupt => Error::BootGeometryCorrupt,
+        error => error,
+    })
 }
 
 fn checked_sector_size<E>(size: usize) -> Result<usize, Error<E>> {
@@ -346,7 +400,7 @@ fn mbr_partition<E>(sector: &[u8]) -> Result<Partition, Error<E>> {
         return Err(Error::InvalidPartitionTable);
     }
     for entry in sector[446..510].chunks_exact(16) {
-        if entry[4] == 0x07 {
+        if matches!(entry[4], 0x07 | 0x0b | 0x0c) {
             let first_lba = le_u32(&entry[8..12]) as u64;
             let sector_count = le_u32(&entry[12..16]) as u64;
             if first_lba != 0 && sector_count != 0 {
@@ -455,11 +509,11 @@ async fn gpt_partition<D: AsyncBlockDevice>(
     candidate.ok_or(Error::PartitionNotFound)
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     crc32_step(0xffff_ffff, bytes) ^ 0xffff_ffff
 }
 
-fn crc32_step(mut state: u32, bytes: &[u8]) -> u32 {
+pub(crate) fn crc32_step(mut state: u32, bytes: &[u8]) -> u32 {
     for byte in bytes.iter().copied() {
         state ^= u32::from(byte);
         for _ in 0..8 {
@@ -513,41 +567,18 @@ fn parse_boot<E>(
     if !matches!(number_of_fats, 1 | 2) {
         return Err(Error::Corrupt);
     }
-    let active_fat = if number_of_fats == 2 {
-        (le_u16(&boot[106..108]) & 1) as u8
-    } else {
-        0
-    };
-    if fat_offset == 0
-        || fat_length == 0
-        || cluster_count == 0
-        || root_cluster < 2
-        || root_cluster >= cluster_count.saturating_add(2)
-    {
-        return Err(Error::Corrupt);
-    }
-    let fat_end = u64::from(fat_offset)
-        .checked_add(
-            u64::from(fat_length)
-                .checked_mul(u64::from(number_of_fats))
-                .ok_or(Error::Corrupt)?,
-        )
-        .ok_or(Error::Corrupt)?;
-    let fat_bytes_required = u64::from(cluster_count)
-        .checked_add(2)
-        .and_then(|entries| entries.checked_mul(4))
-        .ok_or(Error::Corrupt)?;
-    let fat_sectors_required = fat_bytes_required.div_ceil(bytes_per_sector as u64);
-    if fat_offset < 24
-        || u64::from(fat_length) < fat_sectors_required
+    let active_fat = boot[106] & 1;
+    let fat_end = u64::from(fat_offset) + u64::from(fat_length) * u64::from(number_of_fats);
+    if active_fat >= number_of_fats
+        || volume_length < boot::MIN_VOLUME_BYTES / bytes_per_sector as u64
+        || volume_length > partition.sector_count
+        || fat_offset < boot::BOOT_SECTORS
+        || u64::from(fat_length) < boot::fat_sectors(cluster_count, bytes_per_sector)
         || fat_end > u64::from(cluster_heap_offset)
+        || cluster_count
+            != boot::cluster_count(volume_length, cluster_heap_offset, sectors_per_cluster)
+        || !(2..cluster_count + 2).contains(&root_cluster)
     {
-        return Err(Error::Corrupt);
-    }
-    let heap_end = u64::from(cluster_heap_offset)
-        .checked_add(u64::from(cluster_count) * u64::from(sectors_per_cluster))
-        .ok_or(Error::Corrupt)?;
-    if volume_length == 0 || heap_end > volume_length || volume_length > partition.sector_count {
         return Err(Error::Corrupt);
     }
     Ok(Geometry {
@@ -567,12 +598,46 @@ fn parse_boot<E>(
 const BASIC_DATA_GUID_LE: [u8; 16] = [
     0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7,
 ];
-fn le_u16(bytes: &[u8]) -> u16 {
-    u16::from_le_bytes(bytes[..2].try_into().unwrap())
-}
 fn le_u32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes[..4].try_into().unwrap())
 }
 fn le_u64(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes[..8].try_into().unwrap())
+}
+
+pub(crate) async fn discover<D: AsyncBlockDevice>(
+    device: &mut D,
+    scratch: &mut Scratch<'_>,
+) -> Result<Partition, Error<D::Error>> {
+    if device.sector_count() == 0 {
+        return Err(Error::InvalidPartitionTable);
+    }
+    let size = checked_sector_size(device.sector_size())?;
+    scratch
+        .require(size)
+        .map_err(|_| Error::InvalidSectorSize)?;
+    device
+        .read_sector(0, scratch.sector(size))
+        .await
+        .map_err(Error::Device)?;
+    // Removable media may contain a filesystem directly at LBA 0.
+    // In that case the boot code at offset 446 is not a partition table.
+    let partition = if &scratch.sector(size)[3..11] == b"EXFAT   "
+        || crate::fat32::looks_like(scratch.sector(size))
+    {
+        Partition {
+            first_lba: 0,
+            sector_count: device.sector_count(),
+        }
+    } else if has_protective_mbr(scratch.sector(size)) {
+        gpt_partition(device, scratch, size).await?
+    } else {
+        mbr_partition(scratch.sector(size))?
+    };
+    if partition.first_lba >= device.sector_count()
+        || partition.sector_count > device.sector_count() - partition.first_lba
+    {
+        return Err(Error::InvalidPartitionTable);
+    }
+    Ok(partition)
 }

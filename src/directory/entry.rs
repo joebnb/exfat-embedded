@@ -1,5 +1,7 @@
 //! Parsed exFAT file-directory entry sets and directory extents.
 
+pub(crate) mod vfat;
+use super::codec::entry_set_checksum_step as checksum_step;
 use crate::fs::EntryLocator;
 use crate::{Error, Geometry};
 
@@ -15,7 +17,7 @@ pub struct Directory {
     pub no_fat_chain: bool,
     pub(crate) primary: Option<EntryLocator>,
     pub(crate) stream: Option<EntryLocator>,
-    pub(crate) entry_locs: [EntryLocator; 19],
+    pub(crate) entry_locs: [EntryLocator; 21],
     pub(crate) entry_count: u8,
 }
 
@@ -27,7 +29,7 @@ impl Directory {
             no_fat_chain: false,
             primary: None,
             stream: None,
-            entry_locs: [EntryLocator { lba: 0, offset: 0 }; 19],
+            entry_locs: [EntryLocator { lba: 0, offset: 0 }; 21],
             entry_count: 0,
         }
     }
@@ -38,11 +40,13 @@ impl Directory {
 pub struct DirectoryEntry {
     /// Whether this entry describes a directory.
     pub is_directory: bool,
+    /// The on-disk read-only attribute.
+    pub read_only: bool,
     /// First cluster of the stream.
     pub first_cluster: u32,
-    /// Allocated stream length in bytes.
+    /// Logical stream length in bytes. FAT32 directories have no size field.
     pub data_length: u64,
-    /// Logical file length visible to readers.
+    /// Initialized prefix length. Reads up to data_length return zeros after it.
     pub valid_length: u64,
     /// Whether the stream uses contiguous clusters.
     pub no_fat_chain: bool,
@@ -56,7 +60,7 @@ pub struct DirectoryEntry {
     name_len: u8,
     pub(crate) primary: EntryLocator,
     pub(crate) stream: EntryLocator,
-    pub(crate) entry_locs: [EntryLocator; 19],
+    pub(crate) entry_locs: [EntryLocator; 21],
     pub(crate) entry_count: u8,
 }
 
@@ -65,14 +69,14 @@ pub struct DirectoryEntry {
 /// `date_time` packs the FAT date (high 16 bits) and time (low 16 bits).
 /// `ten_millis` refines creation/modification time in 10 ms units; access
 /// timestamps normally leave it zero. `utc_offset` is the signed 15-minute
-/// offset encoded by exFAT, or `0x80` when the writer did not provide one.
+/// offset encoded by exFAT, with bit 7 set when known.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub struct ExfatTimestamp {
     /// FAT-packed local date/time: date in high 16 bits, time in low 16 bits.
     pub date_time: u32,
     /// Additional 10-millisecond units for create/modify timestamps.
     pub ten_millis: u8,
-    /// Signed 15-minute UTC offset, or `0x80` when unspecified.
+    /// Signed 15-minute UTC offset, with bit 7 set when known.
     pub utc_offset: u8,
 }
 
@@ -85,7 +89,7 @@ pub struct ExfatTimestamp {
 pub struct Workspace {
     pub(crate) utf16: [u16; 255],
     pub(crate) entry_set: EntrySet,
-    pub(crate) locators: [EntryLocator; 19],
+    pub(crate) locators: [EntryLocator; 21],
 }
 
 impl Workspace {
@@ -102,6 +106,7 @@ impl Workspace {
         set.ignored = false;
         let entry = &mut set.entry;
         entry.is_directory = false;
+        entry.read_only = false;
         entry.first_cluster = 0;
         entry.data_length = 0;
         entry.valid_length = 0;
@@ -109,7 +114,7 @@ impl Workspace {
         let timestamp = ExfatTimestamp {
             date_time: 0,
             ten_millis: 0,
-            utc_offset: 0x80,
+            utc_offset: 0,
         };
         entry.created = timestamp;
         entry.modified = timestamp;
@@ -127,7 +132,7 @@ impl Workspace {
         Self {
             utf16: [0; 255],
             entry_set: EntrySet::new(),
-            locators: [EntryLocator { lba: 0, offset: 0 }; 19],
+            locators: [EntryLocator { lba: 0, offset: 0 }; 21],
         }
     }
 }
@@ -138,7 +143,27 @@ impl Default for Workspace {
     }
 }
 
+/// A filename formatted directly from UTF-16, replacing malformed units
+/// with U+FFFD. Use DirectoryEntry::name_utf16 for exact comparisons.
+#[derive(Clone, Copy, Debug)]
+pub struct FileName<'a>(&'a [u16]);
+
+impl core::fmt::Display for FileName<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use core::fmt::Write;
+        for ch in char::decode_utf16(self.0.iter().copied()) {
+            f.write_char(ch.unwrap_or(char::REPLACEMENT_CHARACTER))?;
+        }
+        Ok(())
+    }
+}
+
 impl DirectoryEntry {
+    /// Display the filename without allocating a UTF-8 string.
+    pub fn name(&self) -> FileName<'_> {
+        FileName(self.name_utf16())
+    }
+
     /// Filename as its on-volume UTF-16 code units.
     pub fn name_utf16(&self) -> &[u16] {
         &self.name[..usize::from(self.name_len)]
@@ -170,6 +195,14 @@ pub(crate) struct EntrySet {
 }
 
 impl EntrySet {
+    // A previous operation may have stopped midway through a set on I/O
+    // failure. A new scan must never inherit pending secondaries.
+    pub(crate) fn begin_directory(&mut self) {
+        self.secondary_left = 0;
+        self.ignored = false;
+        self.stream_seen = false;
+    }
+
     pub(crate) fn entry(&self) -> &DirectoryEntry {
         &self.entry
     }
@@ -184,6 +217,7 @@ impl EntrySet {
             ignored: false,
             entry: DirectoryEntry {
                 is_directory: false,
+                read_only: false,
                 first_cluster: 0,
                 data_length: 0,
                 valid_length: 0,
@@ -191,23 +225,23 @@ impl EntrySet {
                 created: ExfatTimestamp {
                     date_time: 0,
                     ten_millis: 0,
-                    utc_offset: 0x80,
+                    utc_offset: 0,
                 },
                 modified: ExfatTimestamp {
                     date_time: 0,
                     ten_millis: 0,
-                    utc_offset: 0x80,
+                    utc_offset: 0,
                 },
                 accessed: ExfatTimestamp {
                     date_time: 0,
                     ten_millis: 0,
-                    utc_offset: 0x80,
+                    utc_offset: 0,
                 },
                 name: [0; 255],
                 name_len: 0,
                 primary: EntryLocator { lba: 0, offset: 0 },
                 stream: EntryLocator { lba: 0, offset: 0 },
-                entry_locs: [EntryLocator { lba: 0, offset: 0 }; 19],
+                entry_locs: [EntryLocator { lba: 0, offset: 0 }; 21],
                 entry_count: 0,
             },
         }
@@ -232,6 +266,7 @@ impl EntrySet {
                 // created an ~800-byte temporary on the caller's task stack
                 // for every directory entry set (including SD log creation).
                 let entry = &mut self.entry;
+                entry.read_only = raw[4] & 1 != 0;
                 entry.is_directory = le_u16(&raw[4..6]) & 0x10 != 0;
                 entry.first_cluster = 0;
                 entry.data_length = 0;
@@ -354,15 +389,6 @@ fn le_u64(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes[..8].try_into().unwrap())
 }
 
-fn checksum_step(mut sum: u16, entry: &[u8], primary: bool) -> u16 {
-    for (index, byte) in entry.iter().copied().enumerate() {
-        if !primary || !matches!(index, 2 | 3) {
-            sum = sum.rotate_right(1).wrapping_add(u16::from(byte));
-        }
-    }
-    sum
-}
-
 #[cfg(test)]
 mod workspace_tests {
     use super::*;
@@ -376,7 +402,7 @@ mod workspace_tests {
         });
         work.entry_set.entry.name.fill(65);
         work.entry_set.entry.name_len = 255;
-        work.entry_set.entry.created.utc_offset = 0;
+        work.entry_set.entry.created.utc_offset = 0x80;
         work.entry_set.secondary_left = 17;
         work.entry_set.stream_seen = true;
         work.reset();
@@ -389,8 +415,8 @@ mod workspace_tests {
         assert_eq!(work.entry_set.secondary_left, 0);
         assert!(!work.entry_set.stream_seen);
         assert!(work.entry_set.entry.name_utf16().is_empty());
-        assert_eq!(work.entry_set.entry.created.utc_offset, 0x80);
-        assert_eq!(work.entry_set.entry.modified.utc_offset, 0x80);
-        assert_eq!(work.entry_set.entry.accessed.utc_offset, 0x80);
+        assert_eq!(work.entry_set.entry.created.utc_offset, 0);
+        assert_eq!(work.entry_set.entry.modified.utc_offset, 0);
+        assert_eq!(work.entry_set.entry.accessed.utc_offset, 0);
     }
 }

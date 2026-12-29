@@ -3,5 +3,5 @@
 pub(crate) mod codec;
 mod entry;
 
-pub(crate) use entry::EntrySet;
-pub use entry::{Directory, DirectoryEntry, ExfatTimestamp, Workspace};
+pub use entry::{Directory, DirectoryEntry, ExfatTimestamp, FileName, Workspace};
+pub(crate) use entry::{EntrySet, vfat};

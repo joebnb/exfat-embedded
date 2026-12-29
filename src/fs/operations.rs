@@ -1,21 +1,38 @@
 //! File, path, and directory mutation operations.
 
 use super::{EntryLocator, File};
+use crate::core::boot::EOC;
 use crate::directory::EntrySet;
 use crate::directory::codec::{entry_set_checksum_step, utf8_to_utf16};
 use crate::{AsyncBlockDevice, Directory, DirectoryEntry, Error, FileSystem, Scratch, Workspace};
 
 mod mount;
+mod rename;
+mod replace;
+
+#[derive(Clone, Copy)]
+enum Growth {
+    Append,
+    Reserve(u64),
+    Stage,
+}
+
+mod vfat;
+
+fn name_slot(units: &[u16]) -> [u8; 32] {
+    let mut slot = [0; 32];
+    slot[0] = 0xc1;
+    for (out, unit) in slot[2..].chunks_exact_mut(2).zip(units) {
+        out.copy_from_slice(&unit.to_le_bytes());
+    }
+    slot
+}
 
 struct NewEntrySet<'a> {
     name: &'a [u16],
     attributes: u16,
     first_cluster: u32,
     data_length: u64,
-    no_fat_chain: bool,
-    created: crate::ExfatTimestamp,
-    modified: crate::ExfatTimestamp,
-    accessed: crate::ExfatTimestamp,
 }
 
 impl<D: AsyncBlockDevice> FileSystem<D> {
@@ -25,7 +42,7 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         wanted: u64,
         scratch: &mut Scratch<'_>,
     ) -> Result<u32, Error<D::Error>> {
-        let cluster_count = self.volume.geometry.cluster_count;
+        let cluster_count = self.geometry.cluster_count;
         if wanted >= u64::from(cluster_count) {
             return Err(Error::Corrupt);
         }
@@ -56,7 +73,6 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
                     cluster: previous,
                     next_cluster: cluster,
                     fat_lba: self
-                        .volume
                         .geometry
                         .fat_lba_for_byte(fat_byte)
                         .ok_or(Error::Corrupt)?,
@@ -90,10 +106,15 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         workspace: &mut Workspace,
     ) -> Result<File, Error<D::Error>> {
         let entry = self.lookup_with_workspace(path, scratch, workspace).await?;
+        Self::file_from_entry(&entry)
+    }
+
+    fn file_from_entry(entry: &DirectoryEntry) -> Result<File, Error<D::Error>> {
         if entry.is_directory {
             return Err(Error::IsDirectory);
         }
         Ok(File {
+            read_only: entry.read_only,
             primary: entry.primary,
             stream: entry.stream,
             entry_locs: entry.entry_locs,
@@ -108,6 +129,88 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         })
     }
 
+    /// Move the cursor to an absolute byte offset through EOF. This does no I/O.
+    /// Backward seeks restart FAT traversal on the next read when necessary.
+    pub fn seek(&self, file: &mut File, offset: u64) -> Result<(), Error<D::Error>> {
+        if offset > file.len() {
+            return Err(Error::EndOfFile);
+        }
+        file.position = offset;
+        Ok(())
+    }
+
+    /// Read a complete buffer, rejecting a short file before moving the cursor.
+    /// A device failure can still leave a partially read buffer.
+    pub async fn read_exact(
+        &mut self,
+        file: &mut File,
+        out: &mut [u8],
+        scratch: &mut Scratch<'_>,
+    ) -> Result<(), Error<D::Error>> {
+        if file.len().saturating_sub(file.position) < out.len() as u64 {
+            return Err(Error::EndOfFile);
+        }
+        if self.read(file, out, scratch).await? != out.len() {
+            return Err(Error::EndOfFile);
+        }
+        Ok(())
+    }
+
+    /// Read only initialized bytes, stopping at exFAT ValidDataLength.
+    /// Useful for logs on preallocated media. Normal reads include the zero tail.
+    pub async fn read_initialized(
+        &mut self,
+        file: &mut File,
+        out: &mut [u8],
+        scratch: &mut Scratch<'_>,
+    ) -> Result<usize, Error<D::Error>> {
+        let remaining = file.valid_len().saturating_sub(file.position());
+        let n = remaining.min(out.len() as u64) as usize;
+        self.read(file, &mut out[..n], scratch).await
+    }
+
+    // Only combine aligned sectors proven physically adjacent. Use the
+    // supplied scratch as the transfer limit and keep DMA off user slices.
+    async fn transfer_range(
+        &mut self,
+        file: &mut File,
+        available: usize,
+        scratch: &mut Scratch<'_>,
+    ) -> Result<(u64, usize, usize), Error<D::Error>> {
+        let g = self.geometry;
+        let size = usize::from(g.bytes_per_sector);
+        let bytes = u64::from(g.bytes_per_cluster());
+        let mut index = file.position / bytes;
+        let within = file.position % bytes;
+        let mut cluster = self.file_cluster_at(file, index, scratch).await?;
+        let lba = g.cluster_lba(cluster).ok_or(Error::Corrupt)? + within / size as u64;
+        let offset = within as usize % size;
+        if offset != 0 || available < size {
+            return Ok((lba, offset, available.min(size - offset)));
+        }
+        let limit = available.min(scratch.len()) / size * size;
+        if file.no_fat_chain {
+            // The extent is contiguous. Validate its last referenced cluster
+            // without probing every intervening cluster.
+            let last = (file.position + limit as u64 - 1) / bytes;
+            if last != index {
+                self.file_cluster_at(file, last, scratch).await?;
+            }
+            return Ok((lba, 0, limit));
+        }
+        let mut count = limit.min((bytes - within) as usize);
+        while count < limit {
+            index += 1;
+            let next = self.file_cluster_at(file, index, scratch).await?;
+            if cluster.checked_add(1) != Some(next) {
+                break;
+            }
+            cluster = next;
+            count += (limit - count).min(bytes as usize);
+        }
+        Ok((lba, 0, count))
+    }
+
     /// Read sequentially from a detached file handle.  The handle never
     /// borrows this filesystem; callers may keep it in a long-lived worker.
     pub async fn read(
@@ -116,29 +219,37 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         mut out: &mut [u8],
         scratch: &mut Scratch<'_>,
     ) -> Result<usize, Error<D::Error>> {
-        if file.position >= file.valid_length || out.is_empty() {
+        scratch
+            .require(self.geometry.bytes_per_sector.into())
+            .map_err(|_| Error::InvalidSectorSize)?;
+        if file.position >= file.data_length || out.is_empty() {
             return Ok(0);
         }
-        let wanted = ::core::cmp::min(out.len() as u64, file.valid_length - file.position) as usize;
-        let g = self.volume.geometry;
-        let sector_size = usize::from(g.bytes_per_sector);
-        let cluster_bytes = u64::from(g.bytes_per_cluster());
+        let wanted = ::core::cmp::min(out.len() as u64, file.data_length - file.position) as usize;
+        let sector_size = usize::from(self.geometry.bytes_per_sector);
         let mut done = 0usize;
         while done < wanted {
             let offset = file.position;
-            let cluster_index = offset / cluster_bytes;
-            let cluster = self.file_cluster_at(file, cluster_index, scratch).await?;
-            let within = offset % cluster_bytes;
-            let lba = g.cluster_lba(cluster).ok_or(Error::Corrupt)? + within / sector_size as u64;
-            let sector_offset = within as usize % sector_size;
-            self.device
-                .read_sector(lba, scratch.sector(sector_size))
-                .await
-                .map_err(Error::Device)?;
-            let count = ::core::cmp::min(sector_size - sector_offset, wanted - done);
-            out[..count].copy_from_slice(
-                &scratch.sector(sector_size)[sector_offset..sector_offset + count],
-            );
+            if offset >= file.valid_length {
+                out[..wanted - done].fill(0);
+                file.position += (wanted - done) as u64;
+                return Ok(wanted);
+            }
+            let available = ((wanted - done) as u64).min(file.valid_length - offset) as usize;
+            let (lba, start, count) = self.transfer_range(file, available, scratch).await?;
+            let buf = &mut scratch.bytes[..count.max(sector_size)];
+            if count > sector_size {
+                self.device
+                    .read_sectors(lba, buf)
+                    .await
+                    .map_err(Error::Device)?;
+            } else {
+                self.device
+                    .read_sector(lba, buf)
+                    .await
+                    .map_err(Error::Device)?;
+            }
+            out[..count].copy_from_slice(&buf[start..start + count]);
             file.position += count as u64;
             done += count;
             out = &mut out[count..];
@@ -152,38 +263,56 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
     pub async fn write(
         &mut self,
         file: &mut File,
+        input: &[u8],
+        scratch: &mut Scratch<'_>,
+    ) -> Result<usize, Error<D::Error>> {
+        let n = self.write_data(file, input, scratch).await?;
+        if n != 0 && self.clock.is_some() {
+            self.update_stream(file, scratch).await?;
+        }
+        Ok(n)
+    }
+
+    async fn write_data(
+        &mut self,
+        file: &mut File,
         mut input: &[u8],
         scratch: &mut Scratch<'_>,
     ) -> Result<usize, Error<D::Error>> {
+        scratch
+            .require(self.geometry.bytes_per_sector.into())
+            .map_err(|_| Error::InvalidSectorSize)?;
+        if file.read_only {
+            return Err(Error::ReadOnly);
+        }
         if file.position >= file.valid_length || input.is_empty() {
             return Ok(0);
         }
         let wanted =
             ::core::cmp::min(input.len() as u64, file.valid_length - file.position) as usize;
-        let g = self.volume.geometry;
-        let sector_size = usize::from(g.bytes_per_sector);
-        let cluster_bytes = u64::from(g.bytes_per_cluster());
+        let sector_size = usize::from(self.geometry.bytes_per_sector);
         let mut done = 0usize;
         while done < wanted {
-            let offset = file.position;
-            let index = offset / cluster_bytes;
-            let cluster = self.file_cluster_at(file, index, scratch).await?;
-            let within = offset % cluster_bytes;
-            let lba = g.cluster_lba(cluster).ok_or(Error::Corrupt)? + within / sector_size as u64;
-            let sector_offset = within as usize % sector_size;
-            let count = ::core::cmp::min(sector_size - sector_offset, wanted - done);
-            if sector_offset != 0 || count != sector_size {
+            let (lba, start, count) = self.transfer_range(file, wanted - done, scratch).await?;
+            let buf = &mut scratch.bytes[..count.max(sector_size)];
+            if count < sector_size {
                 self.device
-                    .read_sector(lba, scratch.sector(sector_size))
+                    .read_sector(lba, buf)
                     .await
                     .map_err(Error::Device)?;
             }
-            scratch.sector(sector_size)[sector_offset..sector_offset + count]
-                .copy_from_slice(&input[..count]);
-            self.device
-                .write_sector(lba, scratch.sector(sector_size))
-                .await
-                .map_err(Error::Device)?;
+            buf[start..start + count].copy_from_slice(&input[..count]);
+            if count > sector_size {
+                self.device
+                    .write_sectors(lba, buf)
+                    .await
+                    .map_err(Error::Device)?;
+            } else {
+                self.device
+                    .write_sector(lba, buf)
+                    .await
+                    .map_err(Error::Device)?;
+            }
             file.position += count as u64;
             done += count;
             input = &input[count..];
@@ -191,15 +320,57 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         Ok(done)
     }
 
-    /// Commit all preceding sector writes to the block device.  `Scratch` is
-    /// accepted to keep the mutating API uniform and leaves room for a future
-    /// volume-flags update without changing callers.
-    pub async fn flush(&mut self, _scratch: &mut Scratch<'_>) -> Result<(), Error<D::Error>> {
+    // Expose an initialized prefix only after any gap and the user's
+    // bytes have reached the media. A failed write keeps the old length.
+    /// Write at the cursor through logical EOF, initializing a reserved
+    /// exFAT range when needed. Returns the number of bytes that fit.
+    pub async fn write_in_place(
+        &mut self,
+        file: &mut File,
+        data: &[u8],
+        scratch: &mut Scratch<'_>,
+    ) -> Result<usize, Error<D::Error>> {
+        let end = file
+            .position
+            .saturating_add(data.len() as u64)
+            .min(file.data_length);
+        if data.is_empty() || end <= file.valid_length {
+            return self.write(file, data, scratch).await;
+        }
+        let mut staged = *file;
+        self.initialize_gap(&mut staged, file.position, scratch)
+            .await?;
+        staged.valid_length = end;
+        let count = self.write_data(&mut staged, data, scratch).await?;
+        self.update_stream(&staged, scratch).await?;
+        *file = staged;
+        Ok(count)
+    }
+
+    async fn initialize_gap(
+        &mut self,
+        file: &mut File,
+        until: u64,
+        scratch: &mut Scratch<'_>,
+    ) -> Result<(), Error<D::Error>> {
+        if file.valid_length < until {
+            file.position = file.valid_length;
+            file.valid_length = until;
+            while file.position < until {
+                let n = (until - file.position).min(128) as usize;
+                self.write_data(file, &[0; 128][..n], scratch).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Publish any pending FAT32 FSInfo hint and flush the block device.
+    pub async fn flush(&mut self, scratch: &mut Scratch<'_>) -> Result<(), Error<D::Error>> {
+        self.flush_fs_info(scratch).await?;
         self.device.flush().await.map_err(Error::Device)
     }
 
-    /// Create a regular file in the root directory.  Nested creation is built
-    /// on the same directory-entry writer once directory growth is enabled.
+    /// Create or truncate a file below an existing parent directory.
     #[inline(never)]
     pub async fn create(
         &mut self,
@@ -223,8 +394,38 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         scratch: &mut Scratch<'_>,
         workspace: &mut Workspace,
     ) -> Result<File, Error<D::Error>> {
-        let path = path.trim_matches('/');
-        if path.is_empty() {
+        self.create_impl(path, scratch, workspace, false).await
+    }
+
+    /// Create a file only if no file or directory already has this name.
+    pub async fn create_new(
+        &mut self,
+        path: &str,
+        scratch: &mut Scratch<'_>,
+    ) -> Result<File, Error<D::Error>> {
+        self.create_new_with_workspace(path, scratch, &mut Workspace::new())
+            .await
+    }
+
+    /// Non-overwriting creation using caller-owned path storage.
+    pub async fn create_new_with_workspace(
+        &mut self,
+        path: &str,
+        scratch: &mut Scratch<'_>,
+        workspace: &mut Workspace,
+    ) -> Result<File, Error<D::Error>> {
+        self.create_impl(path, scratch, workspace, true).await
+    }
+
+    async fn create_impl(
+        &mut self,
+        path: &str,
+        scratch: &mut Scratch<'_>,
+        workspace: &mut Workspace,
+        exclusive: bool,
+    ) -> Result<File, Error<D::Error>> {
+        let path = path.trim_start_matches('/');
+        if path.is_empty() || path.ends_with('/') {
             return Err(Error::InvalidPath);
         }
         let (parent, name) = match path.rsplit_once('/') {
@@ -234,17 +435,22 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
                     .await?;
                 (entry.directory().ok_or(Error::NotDirectory)?, name)
             }
-            None => (Directory::root(self.volume.geometry), path),
+            None => (Directory::root(self.geometry), path),
         };
-        match self.open_with_workspace(path, scratch, workspace).await {
-            Ok(mut file) => {
-                self.truncate(&mut file, 0, scratch).await?;
-                return Ok(file);
-            }
-            Err(Error::PathNotFound) => {}
-            Err(error) => return Err(error),
-        }
         let len = utf8_to_utf16(name, &mut workspace.utf16)?;
+        if self.find_child(parent, len, scratch, workspace).await? {
+            if exclusive {
+                return Err(Error::AlreadyExists);
+            }
+            let mut file = Self::file_from_entry(workspace.entry_set.entry())?;
+            self.truncate(&mut file, 0, scratch).await?;
+            return Ok(file);
+        }
+        if self.is_fat32() {
+            self.vfat_create(parent, len, None, false, scratch, workspace)
+                .await?;
+            return self.open_with_workspace(path, scratch, workspace).await;
+        }
         let names = len.div_ceil(15);
         let entries = 2 + names;
         let entry_locs = self
@@ -257,15 +463,12 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
                 attributes: 0,
                 first_cluster: 0,
                 data_length: 0,
-                no_fat_chain: true,
-                created: crate::ExfatTimestamp::default(),
-                modified: crate::ExfatTimestamp::default(),
-                accessed: crate::ExfatTimestamp::default(),
             },
             scratch,
         )
         .await?;
         Ok(File {
+            read_only: false,
             primary: entry_locs[0],
             stream: entry_locs[1],
             entry_locs,
@@ -274,13 +477,13 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
             data_length: 0,
             valid_length: 0,
             position: 0,
-            no_fat_chain: true,
+            no_fat_chain: false,
             cached_cluster_index: None,
             cached_cluster: 0,
         })
     }
 
-    /// Ensure every UTF-8 path component exists as an exFAT directory.
+    /// Ensure every UTF-8 path component exists as a directory.
     #[inline(never)]
     pub async fn create_dir_all(
         &mut self,
@@ -299,15 +502,8 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         scratch: &mut Scratch<'_>,
         workspace: &mut Workspace,
     ) -> Result<(), Error<D::Error>> {
-        let path = path.trim_matches('/');
-        if path.is_empty() {
-            return Err(Error::InvalidPath);
-        }
-        let mut parent = Directory::root(self.volume.geometry);
-        for name in path.split('/') {
-            if name.is_empty() {
-                continue;
-            }
+        let mut parent = Directory::root(self.geometry);
+        for name in crate::path::components(path)? {
             let len = utf8_to_utf16(name, &mut workspace.utf16)?;
             if self.find_child(parent, len, scratch, workspace).await? {
                 parent = workspace
@@ -317,13 +513,21 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
                     .ok_or(Error::NotDirectory)?;
                 continue;
             }
+            if self.is_fat32() {
+                let cluster = self
+                    .vfat_create(parent, len, None, true, scratch, workspace)
+                    .await?;
+                parent = Directory::root(self.geometry);
+                parent.first_cluster = cluster;
+                continue;
+            }
             let names = len.div_ceil(15);
             let entries = 2 + names;
             let entry_locs = self
                 .find_free_entries(parent, entries, scratch, workspace)
                 .await?;
             let cluster = self.allocate_cluster(scratch).await?;
-            let cluster_bytes = u64::from(self.volume.geometry.bytes_per_cluster());
+            let cluster_bytes = u64::from(self.geometry.bytes_per_cluster());
             self.write_entry_set(
                 &entry_locs[..entries],
                 NewEntrySet {
@@ -331,10 +535,6 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
                     attributes: 0x10,
                     first_cluster: cluster,
                     data_length: cluster_bytes,
-                    no_fat_chain: false,
-                    created: crate::ExfatTimestamp::default(),
-                    modified: crate::ExfatTimestamp::default(),
-                    accessed: crate::ExfatTimestamp::default(),
                 },
                 scratch,
             )
@@ -374,10 +574,9 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         scratch: &mut Scratch<'_>,
         workspace: &mut Workspace,
     ) -> Result<(), Error<D::Error>> {
-        let entry = self
-            .lookup_with_workspace(path.trim_matches('/'), scratch, workspace)
-            .await?;
-        self.remove_entry_tree(entry, scratch).await
+        let entry = self.lookup_with_workspace(path, scratch, workspace).await?;
+        self.remove_entry(entry, scratch, &mut workspace.entry_set)
+            .await
     }
 
     /// Return whether `path` names an empty directory.
@@ -401,155 +600,49 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         scratch: &mut Scratch<'_>,
         workspace: &mut Workspace,
     ) -> Result<bool, Error<D::Error>> {
-        let entry = self
-            .lookup_with_workspace(path.trim_matches('/'), scratch, workspace)
-            .await?;
-        let directory = entry.directory().ok_or(Error::NotDirectory)?;
-        Ok(self
-            .first_directory_entry(directory, scratch)
-            .await?
-            .is_none())
+        let directory = if !path.is_empty() && path.trim_matches('/').is_empty() {
+            Directory::root(self.geometry)
+        } else {
+            self.lookup_with_workspace(path, scratch, workspace)
+                .await?
+                .directory()
+                .ok_or(Error::NotDirectory)?
+        };
+        self.directory_empty(directory, scratch, &mut workspace.entry_set)
+            .await
     }
 
-    async fn remove_entry_tree(
+    async fn remove_entry(
         &mut self,
         entry: DirectoryEntry,
         scratch: &mut Scratch<'_>,
+        set: &mut EntrySet,
     ) -> Result<(), Error<D::Error>> {
-        if let Some(directory) = entry.directory() {
-            // An async recursive traversal would require an unbounded boxed
-            // future. Keep this allocation-free primitive honest: callers may
-            // remove files and empty directories, while a future explicit
-            // caller-owned traversal stack can perform recursive deletion.
-            if self
-                .first_directory_entry(directory, scratch)
-                .await?
-                .is_some()
-            {
-                return Err(Error::DirectoryNotEmpty);
-            }
+        if entry.read_only {
+            return Err(Error::ReadOnly);
+        }
+        if let Some(directory) = entry.directory()
+            && !self.directory_empty(directory, scratch, set).await?
+        {
+            return Err(Error::DirectoryNotEmpty);
         }
         self.retire_entry_set(&entry, scratch).await?;
         self.release_entry_clusters(&entry, scratch).await
     }
 
-    async fn first_directory_entry(
+    async fn directory_empty(
         &mut self,
         directory: Directory,
         scratch: &mut Scratch<'_>,
-    ) -> Result<Option<DirectoryEntry>, Error<D::Error>> {
-        let mut first = None;
-        self.read_directory(directory, scratch, |entry| {
-            first = Some(entry.clone());
+        set: &mut EntrySet,
+    ) -> Result<bool, Error<D::Error>> {
+        let mut empty = true;
+        self.read_directory_into(directory, scratch, set, |_| {
+            empty = false;
             false
         })
         .await?;
-        Ok(first)
-    }
-
-    /// Rename a file or directory inside its current parent directory.
-    ///
-    /// The operation preserves all stream metadata and timestamps. If the
-    /// new name needs more directory slots, it writes a replacement entry set
-    /// in the same parent before retiring the original one.
-    pub async fn rename(
-        &mut self,
-        path: &str,
-        new_name: &str,
-        scratch: &mut Scratch<'_>,
-    ) -> Result<(), Error<D::Error>> {
-        let mut workspace = Workspace::new();
-        self.rename_with_workspace(path, new_name, scratch, &mut workspace)
-            .await
-    }
-
-    /// [`Self::rename`] using caller-owned workspace.
-    pub async fn rename_with_workspace(
-        &mut self,
-        path: &str,
-        new_name: &str,
-        scratch: &mut Scratch<'_>,
-        workspace: &mut Workspace,
-    ) -> Result<(), Error<D::Error>> {
-        if new_name.is_empty() || new_name.contains('/') {
-            return Err(Error::InvalidPath);
-        }
-        let entry = self
-            .lookup_with_workspace(path.trim_matches('/'), scratch, workspace)
-            .await?;
-        let len = utf8_to_utf16(new_name, &mut workspace.utf16)?;
-        let name_entries = len.div_ceil(15);
-        if name_entries + 2 > usize::from(entry.entry_count) {
-            let parent = match path.trim_matches('/').rsplit_once('/') {
-                Some((parent_path, _)) => self
-                    .lookup_with_workspace(parent_path, scratch, workspace)
-                    .await?
-                    .directory()
-                    .ok_or(Error::NotDirectory)?,
-                None => Directory::root(self.volume.geometry),
-            };
-            let locators = self
-                .find_free_entries(parent, name_entries + 2, scratch, workspace)
-                .await?;
-            self.write_entry_set(
-                &locators[..name_entries + 2],
-                NewEntrySet {
-                    name: &workspace.utf16[..len],
-                    attributes: if entry.is_directory { 0x10 } else { 0 },
-                    first_cluster: entry.first_cluster,
-                    data_length: entry.data_length,
-                    no_fat_chain: entry.no_fat_chain,
-                    created: entry.created,
-                    modified: entry.modified,
-                    accessed: entry.accessed,
-                },
-                scratch,
-            )
-            .await?;
-            return self.retire_entry_set(&entry, scratch).await;
-        }
-        let hash = self
-            .upcase_name_hash(&workspace.utf16[..len], scratch)
-            .await?;
-        let size = usize::from(self.volume.geometry.bytes_per_sector);
-        self.device
-            .read_sector(entry.stream.lba, scratch.sector(size))
-            .await
-            .map_err(Error::Device)?;
-        let stream = usize::from(entry.stream.offset);
-        scratch.sector(size)[stream + 3] = len as u8;
-        scratch.sector(size)[stream + 4..stream + 6].copy_from_slice(&hash.to_le_bytes());
-        self.device
-            .write_sector(entry.stream.lba, scratch.sector(size))
-            .await
-            .map_err(Error::Device)?;
-        for (index, locator) in entry.entry_locs[2..usize::from(entry.entry_count)]
-            .iter()
-            .copied()
-            .enumerate()
-        {
-            self.device
-                .read_sector(locator.lba, scratch.sector(size))
-                .await
-                .map_err(Error::Device)?;
-            let offset = usize::from(locator.offset);
-            let row = &mut scratch.sector(size)[offset..offset + 32];
-            row[0] = 0xc1;
-            row[2..32].fill(0);
-            let start = index * 15;
-            for (unit_index, unit) in workspace.utf16[start..len.min(start + 15)]
-                .iter()
-                .copied()
-                .enumerate()
-            {
-                row[2 + unit_index * 2..4 + unit_index * 2].copy_from_slice(&unit.to_le_bytes());
-            }
-            self.device
-                .write_sector(locator.lba, scratch.sector(size))
-                .await
-                .map_err(Error::Device)?;
-        }
-        self.recompute_entry_checksum(&entry, scratch).await
+        Ok(empty)
     }
 
     /// Append initialized bytes, allocating clusters and committing metadata.
@@ -559,11 +652,45 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         input: &[u8],
         scratch: &mut Scratch<'_>,
     ) -> Result<usize, Error<D::Error>> {
-        if input.is_empty() {
+        self.grow(file, input, Growth::Append, scratch).await
+    }
+
+    /// Grow logical EOF to at least `len` and reserve its clusters up front.
+    /// The cursor is preserved. New bytes read as zero. Use cursor writes
+    /// within the reservation, then truncate unused space before closing.
+    /// Appending always starts at logical EOF, beyond the reservation.
+    pub async fn preallocate(
+        &mut self,
+        file: &mut File,
+        len: u64,
+        scratch: &mut Scratch<'_>,
+    ) -> Result<(), Error<D::Error>> {
+        self.grow(file, &[], Growth::Reserve(len), scratch)
+            .await
+            .map(|_| ())
+    }
+
+    async fn grow(
+        &mut self,
+        file: &mut File,
+        input: &[u8],
+        growth: Growth,
+        scratch: &mut Scratch<'_>,
+    ) -> Result<usize, Error<D::Error>> {
+        scratch
+            .require(self.geometry.bytes_per_sector.into())
+            .map_err(|_| Error::InvalidSectorSize)?;
+        if file.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let target = match growth {
+            Growth::Reserve(len) => len,
+            _ => 0,
+        };
+        if input.is_empty() && target <= file.len() {
             return Ok(0);
         }
         let original = *file;
-        file.cached_cluster_index = None;
         macro_rules! restore_on_err {
             ($result:expr) => {
                 match $result {
@@ -575,13 +702,37 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
                 }
             };
         }
-        let g = self.volume.geometry;
+        let g = self.geometry;
         let cluster_bytes = u64::from(g.bytes_per_cluster());
-        let end = restore_on_err!(
-            file.valid_length
+        let old_len = file.data_length;
+        let end = if input.is_empty() {
+            target
+        } else {
+            old_len
                 .checked_add(input.len() as u64)
-                .ok_or(Error::NoSpace)
-        );
+                .ok_or(Error::NoSpace)?
+        };
+        if self.is_fat32() && end > u64::from(u32::MAX) {
+            return Err(Error::FileTooLarge);
+        }
+        if end.div_ceil(cluster_bytes) > u64::from(g.cluster_count) {
+            return Err(Error::NoSpace);
+        }
+        let allocated = old_len.div_ceil(cluster_bytes);
+        let needed = end.div_ceil(cluster_bytes) - allocated;
+        let preferred = if file.no_fat_chain {
+            file.first_cluster.saturating_add(allocated as u32)
+        } else {
+            file.cached_cluster_index
+                .map_or(file.first_cluster, |_| file.cached_cluster)
+                .saturating_add(1)
+        };
+        self.check_growth(needed as u32, preferred, scratch).await?;
+        // DataLength is the logical EOF. Only the allocation rounds up.
+        file.data_length = old_len.div_ceil(cluster_bytes) * cluster_bytes;
+        if file.first_cluster == 0 {
+            file.no_fat_chain = !self.is_fat32();
+        }
         while file.data_length < end {
             let last = if file.first_cluster == 0 {
                 None
@@ -597,8 +748,7 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
             } else {
                 let last_index = file.data_length.saturating_sub(1) / cluster_bytes;
                 Some(restore_on_err!(
-                    self.cluster_at(file.first_cluster, last_index, scratch)
-                        .await
+                    self.file_cluster_at(file, last_index, scratch).await
                 ))
             };
             let preferred = if let Some(last) = last {
@@ -643,15 +793,32 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
                     .ok_or(Error::NoSpace)
             );
         }
-        let old_len = file.valid_length;
+        // Do not expose undefined media contents when extending a stream
+        // with a host-reserved, not yet initialized tail (§7.6.6).
+        file.data_length = end;
+        if input.is_empty() {
+            // FAT32 has no ValidDataLength. New clusters are already zeroed,
+            // but an existing last cluster can contain stale bytes after EOF.
+            if self.is_fat32() {
+                let tail = (allocated * cluster_bytes).min(end);
+                restore_on_err!(self.initialize_gap(file, tail, scratch).await);
+                file.valid_length = end;
+            }
+            file.position = original.position;
+            restore_on_err!(self.update_stream(file, scratch).await);
+            return Ok(0);
+        }
+        restore_on_err!(self.initialize_gap(file, old_len, scratch).await);
         file.position = old_len;
         file.valid_length = end;
-        let written = restore_on_err!(self.write(file, input, scratch).await);
+        let written = restore_on_err!(self.write_data(file, input, scratch).await);
         if written != input.len() {
             *file = original;
             return Err(Error::Corrupt);
         }
-        restore_on_err!(self.update_stream(file, scratch).await);
+        if !matches!(growth, Growth::Stage) {
+            restore_on_err!(self.update_stream(file, scratch).await);
+        }
         Ok(written)
     }
 
@@ -664,67 +831,105 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         len: u64,
         scratch: &mut Scratch<'_>,
     ) -> Result<(), Error<D::Error>> {
-        if len > file.valid_length {
+        scratch
+            .require(self.geometry.bytes_per_sector.into())
+            .map_err(|_| Error::InvalidSectorSize)?;
+        if file.read_only {
+            return Err(Error::ReadOnly);
+        }
+        if len > file.data_length {
             return Err(Error::EndOfFile);
         }
-        let cluster_bytes = u64::from(self.volume.geometry.bytes_per_cluster());
-        let keep = if len == 0 {
-            0
-        } else {
-            len.div_ceil(cluster_bytes)
-        };
-        let allocated = if file.data_length == 0 {
-            0
-        } else {
-            file.data_length.div_ceil(cluster_bytes)
-        };
+        let cluster_bytes = u64::from(self.geometry.bytes_per_cluster());
+        let keep = len.div_ceil(cluster_bytes);
+        let allocated = file.data_length.div_ceil(cluster_bytes);
+        let contiguous = file.no_fat_chain;
+        let mut release = file.first_cluster;
+        let mut cut = None;
         if keep < allocated {
-            if keep == 0 {
-                let mut cluster = file.first_cluster;
-                for _ in 0..allocated {
-                    let next = if file.no_fat_chain {
-                        cluster.checked_add(1).ok_or(Error::Corrupt)?
-                    } else {
-                        self.next_cluster(cluster, scratch).await?
-                    };
-                    self.set_fat(cluster, 0, scratch).await?;
-                    self.set_bitmap(cluster, false, scratch).await?;
-                    cluster = next;
-                }
-                file.first_cluster = 0;
+            if allocated > u64::from(self.geometry.cluster_count) {
+                return Err(Error::Corrupt);
+            }
+            if contiguous {
+                let last = release
+                    .checked_add(allocated as u32 - 1)
+                    .ok_or(Error::Corrupt)?;
+                self.geometry.cluster_lba(last).ok_or(Error::Corrupt)?;
+                release += keep as u32;
             } else {
-                let last = if file.no_fat_chain {
-                    file.first_cluster
-                        .checked_add(u32::try_from(keep).map_err(|_| Error::Corrupt)?)
-                        .and_then(|cluster| cluster.checked_sub(1))
-                        .ok_or(Error::Corrupt)?
-                } else {
-                    self.cluster_at(file.first_cluster, keep - 1, scratch)
-                        .await?
-                };
-                let mut cluster = if file.no_fat_chain {
-                    last.checked_add(1).ok_or(Error::Corrupt)?
-                } else {
-                    self.next_cluster(last, scratch).await?
-                };
-                self.set_fat(last, 0xffff_ffff, scratch).await?;
-                for _ in keep..allocated {
-                    let next = if file.no_fat_chain {
-                        cluster.checked_add(1).ok_or(Error::Corrupt)?
-                    } else {
-                        self.next_cluster(cluster, scratch).await?
-                    };
-                    self.set_fat(cluster, 0, scratch).await?;
-                    self.set_bitmap(cluster, false, scratch).await?;
-                    cluster = next;
+                // Reject short, cyclic and overlong chains before touching
+                // either the directory or allocation metadata.
+                let mut current = release;
+                for index in 0..allocated {
+                    let next = self.next_cluster(current, scratch).await?;
+                    if index + 1 == keep {
+                        cut = Some(current);
+                        release = next;
+                    }
+                    current = next;
+                }
+                if current != EOC {
+                    return Err(Error::Corrupt);
                 }
             }
-            file.data_length = keep.checked_mul(cluster_bytes).ok_or(Error::Corrupt)?;
-            file.cached_cluster_index = None;
         }
-        file.valid_length = len;
-        file.position = ::core::cmp::min(file.position, len);
-        self.update_stream(file, scratch).await
+        // Publish the shorter stream first. A failed directory write must
+        // never expose old file data through a cluster marked free.
+        let mut shorter = *file;
+        shorter.data_length = len;
+        shorter.valid_length = file.valid_length.min(len);
+        shorter.position = file.position.min(len);
+        shorter.cached_cluster_index = None;
+        if len == 0 {
+            shorter.first_cluster = 0;
+            shorter.no_fat_chain = false;
+        }
+        self.update_stream(&shorter, scratch).await?;
+        *file = shorter;
+        if let Some(last) = cut {
+            self.set_fat(last, EOC, scratch).await?;
+        }
+        for index in keep..allocated {
+            let next = if contiguous || index + 1 == allocated {
+                release + 1
+            } else {
+                self.next_cluster(release, scratch).await?
+            };
+            self.set_fat(release, 0, scratch).await?;
+            self.set_bitmap(release, false, scratch).await?;
+            release = next;
+        }
+        Ok(())
+    }
+
+    /// Test for a file or directory. Propagates I/O and metadata errors.
+    pub async fn exists(
+        &mut self,
+        path: &str,
+        scratch: &mut Scratch<'_>,
+    ) -> Result<bool, Error<D::Error>> {
+        self.exists_with_workspace(path, scratch, &mut Workspace::new())
+            .await
+    }
+
+    /// Existence check using caller-owned path storage.
+    pub async fn exists_with_workspace(
+        &mut self,
+        path: &str,
+        scratch: &mut Scratch<'_>,
+        workspace: &mut Workspace,
+    ) -> Result<bool, Error<D::Error>> {
+        if path.is_empty() {
+            return Err(Error::InvalidPath);
+        }
+        if path.trim_matches('/').is_empty() {
+            return Ok(true);
+        }
+        match self.lookup_with_workspace(path, scratch, workspace).await {
+            Ok(_) => Ok(true),
+            Err(Error::PathNotFound) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Resolve an absolute or relative UTF-8 path without allocating.
@@ -747,8 +952,8 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         scratch: &mut Scratch<'_>,
         workspace: &mut Workspace,
     ) -> Result<DirectoryEntry, Error<D::Error>> {
-        let mut directory = Directory::root(self.volume.geometry);
-        let mut segments = path.split('/').filter(|segment| !segment.is_empty());
+        let mut directory = Directory::root(self.geometry);
+        let mut segments = crate::path::components(path)?;
         let mut current = match segments.next() {
             Some(segment) => segment,
             None => return Err(Error::PathNotFound),
@@ -770,6 +975,9 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
                     directory = entry.directory().ok_or(Error::NotDirectory)?;
                     current = next;
                 }
+                None if path.ends_with('/') && !entry.is_directory => {
+                    return Err(Error::NotDirectory);
+                }
                 None => return Ok(entry.clone()),
             }
         }
@@ -782,7 +990,27 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         scratch: &mut Scratch<'_>,
         workspace: &mut Workspace,
     ) -> Result<bool, Error<D::Error>> {
-        let geometry = self.volume.geometry;
+        if let crate::fs::Metadata::Fat32(meta) = &self.metadata {
+            let allow_alias = meta.aliases;
+            let wanted = &workspace.utf16[..wanted_len];
+            let mut alias_only = false;
+            let found = self
+                .vfat_scan(directory, scratch, &mut workspace.entry_set, |e, raw| {
+                    if crate::directory::vfat::equal(e.name_utf16(), wanted) {
+                        return true;
+                    }
+                    let mut alias = [0; 12];
+                    let n = crate::directory::vfat::short_name(raw, &mut alias);
+                    alias_only = crate::directory::vfat::equal(&alias[..n], wanted);
+                    alias_only
+                })
+                .await?;
+            if alias_only && !allow_alias {
+                return Err(Error::InvalidPath);
+            }
+            return Ok(found);
+        }
+        let geometry = self.geometry;
         let size = usize::from(geometry.bytes_per_sector);
         scratch
             .require(size)
@@ -790,6 +1018,7 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         let mut cluster = directory.first_cluster;
         let mut remaining = directory.data_length;
         let entries = &mut workspace.entry_set;
+        entries.begin_directory();
         let mut visited = 0u32;
         loop {
             visited = visited.checked_add(1).ok_or(Error::Corrupt)?;
@@ -849,10 +1078,14 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
                 }
             }
             if directory.no_fat_chain {
-                return Ok(false);
+                if remaining == 0 {
+                    return Ok(false);
+                }
+                cluster = cluster.checked_add(1).ok_or(Error::Corrupt)?;
+                continue;
             }
             cluster = self.next_cluster(cluster, scratch).await?;
-            if cluster >= 0xffff_fff8 {
+            if cluster == EOC {
                 return Ok(false);
             }
             if cluster < 2 {
@@ -897,64 +1130,13 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
                 unit
             });
         }
-        if !self.volume.upcase_is_valid() {
+        if !self.exfat_volume().ok_or(Error::Corrupt)?.upcase_is_valid() {
             return Err(Error::UpcaseTableCorrupt);
         }
-        let table = self.volume.upcase_table();
-        let mut code = 0u32;
-        let mut byte = 0u64;
-        while byte + 2 <= table.byte_length {
-            let value = self.upcase_word(byte, scratch).await?;
-            byte += 2;
-            if value == 0xffff {
-                if byte + 2 > table.byte_length {
-                    return Err(Error::Corrupt);
-                }
-                let skipped = u32::from(self.upcase_word(byte, scratch).await?);
-                byte += 2;
-                let end = code.checked_add(skipped).ok_or(Error::Corrupt)?;
-                if (code..end).contains(&u32::from(unit)) {
-                    return Ok(unit);
-                }
-                code = end;
-            } else {
-                if code == u32::from(unit) {
-                    return Ok(value);
-                }
-                code += 1;
-            }
-        }
-        Err(Error::Corrupt)
-    }
-
-    async fn upcase_word(
-        &mut self,
-        byte: u64,
-        scratch: &mut Scratch<'_>,
-    ) -> Result<u16, Error<D::Error>> {
-        let table = self.volume.upcase_table();
-        if byte + 2 > table.byte_length {
-            return Err(Error::Corrupt);
-        }
-        let geometry = self.volume.geometry;
-        let bytes_per_cluster = u64::from(geometry.bytes_per_cluster());
-        let cluster = self
-            .cluster_at(table.first_cluster, byte / bytes_per_cluster, scratch)
-            .await?;
-        let within = byte % bytes_per_cluster;
-        let size = usize::from(geometry.bytes_per_sector);
-        let lba = geometry.cluster_lba(cluster).ok_or(Error::Corrupt)? + within / size as u64;
-        let offset = within as usize % size;
-        if offset + 2 > size {
-            return Err(Error::Corrupt);
-        }
-        self.device
-            .read_sector(lba, scratch.sector(size))
-            .await
-            .map_err(Error::Device)?;
-        Ok(u16::from_le_bytes(
-            scratch.sector(size)[offset..offset + 2].try_into().unwrap(),
-        ))
+        let table = self.exfat_volume().ok_or(Error::Corrupt)?.upcase_table();
+        crate::mount::scan_upcase(&mut self.device, self.geometry, table, Some(unit), scratch)
+            .await?
+            .ok_or(Error::UpcaseTableCorrupt)
     }
 
     /// Visit each allocated entry in the root directory.  Directory clusters
@@ -968,7 +1150,7 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
     where
         F: FnMut(&DirectoryEntry) -> bool,
     {
-        let root = Directory::root(self.volume.geometry);
+        let root = Directory::root(self.geometry);
         self.read_directory(root, scratch, visitor).await
     }
 
@@ -979,19 +1161,35 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         &mut self,
         directory: Directory,
         scratch: &mut Scratch<'_>,
-        mut visitor: F,
+        visitor: F,
     ) -> Result<(), Error<D::Error>>
     where
         F: FnMut(&DirectoryEntry) -> bool,
     {
-        let geometry = self.volume.geometry;
+        self.read_directory_into(directory, scratch, &mut EntrySet::new(), visitor)
+            .await
+    }
+
+    pub(crate) async fn read_directory_into(
+        &mut self,
+        directory: Directory,
+        scratch: &mut Scratch<'_>,
+        entry_set: &mut EntrySet,
+        mut visitor: impl FnMut(&DirectoryEntry) -> bool,
+    ) -> Result<(), Error<D::Error>> {
+        entry_set.begin_directory();
+        if self.is_fat32() {
+            self.vfat_scan(directory, scratch, entry_set, |e, _| !visitor(e))
+                .await?;
+            return Ok(());
+        }
+        let geometry = self.geometry;
         let sector_size = usize::from(geometry.bytes_per_sector);
         scratch
             .require(sector_size)
             .map_err(|_| Error::InvalidSectorSize)?;
         let mut cluster = directory.first_cluster;
         let mut remaining = directory.data_length;
-        let mut entry_set = EntrySet::new();
         let mut visited = 0u32;
         loop {
             visited = visited.checked_add(1).ok_or(Error::Corrupt)?;
@@ -1040,7 +1238,7 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
                 continue;
             }
             cluster = self.next_cluster(cluster, scratch).await?;
-            if cluster >= 0xffff_fff8 {
+            if cluster == EOC {
                 return Ok(());
             }
             if cluster < 2 {
@@ -1054,8 +1252,9 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         cluster: u32,
         scratch: &mut Scratch<'_>,
     ) -> Result<u32, Error<D::Error>> {
-        let g = self.volume.geometry;
+        let g = self.geometry;
         let sector_size = usize::from(g.bytes_per_sector);
+        g.cluster_lba(cluster).ok_or(Error::Corrupt)?;
         let fat_byte = u64::from(cluster) * 4;
         let lba = g.fat_lba_for_byte(fat_byte).ok_or(Error::Corrupt)?;
         let offset = (fat_byte as usize) % sector_size;
@@ -1063,11 +1262,16 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
             .read_sector(lba, scratch.sector(sector_size))
             .await
             .map_err(Error::Device)?;
-        Ok(u32::from_le_bytes(
+        let raw = u32::from_le_bytes(
             scratch.sector(sector_size)[offset..offset + 4]
                 .try_into()
                 .unwrap(),
-        ))
+        );
+        if !self.is_fat32() {
+            return Ok(raw);
+        }
+        let value = raw & crate::fat32::MASK;
+        Ok(if value >= 0x0fff_fff8 { EOC } else { value })
     }
 
     async fn write_entry_set(
@@ -1082,73 +1286,68 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
             return Err(Error::Corrupt);
         }
         let name_hash = self.upcase_name_hash(contents.name, scratch).await?;
-        let size = usize::from(self.volume.geometry.bytes_per_sector);
-        let mut checksum = 0u16;
-        for (index, locator) in locators.iter().copied().enumerate() {
-            let mut entry = [0u8; 32];
-            match index {
-                0 => {
-                    entry[0] = 0x85;
-                    entry[1] = (locators.len() - 1) as u8;
-                    entry[4..6].copy_from_slice(&contents.attributes.to_le_bytes());
-                    entry[8..12].copy_from_slice(&contents.created.date_time.to_le_bytes());
-                    entry[12..16].copy_from_slice(&contents.modified.date_time.to_le_bytes());
-                    entry[16..20].copy_from_slice(&contents.accessed.date_time.to_le_bytes());
-                    entry[20] = contents.created.ten_millis;
-                    entry[21] = contents.modified.ten_millis;
-                    entry[22] = contents.created.utc_offset;
-                    entry[23] = contents.modified.utc_offset;
-                    entry[24] = contents.accessed.utc_offset;
-                }
-                1 => {
-                    entry[0] = 0xc0;
-                    entry[1] = if contents.no_fat_chain { 0x03 } else { 0x01 };
-                    entry[3] = contents.name.len() as u8;
-                    entry[4..6].copy_from_slice(&name_hash.to_le_bytes());
-                    entry[8..16].copy_from_slice(&contents.data_length.to_le_bytes());
-                    entry[20..24].copy_from_slice(&contents.first_cluster.to_le_bytes());
-                    entry[24..32].copy_from_slice(&contents.data_length.to_le_bytes());
-                }
-                name_index => {
-                    entry[0] = 0xc1;
-                    let begin = (name_index - 2) * 15;
-                    for (unit_index, unit) in contents.name
-                        [begin..::core::cmp::min(begin + 15, contents.name.len())]
-                        .iter()
-                        .copied()
-                        .enumerate()
-                    {
-                        entry[2 + unit_index * 2..4 + unit_index * 2]
-                            .copy_from_slice(&unit.to_le_bytes());
-                    }
-                }
-            }
-            checksum = entry_set_checksum_step(checksum, &entry, index == 0);
-            let offset = usize::from(locator.offset);
-            if offset + 32 > size {
-                return Err(Error::Corrupt);
-            }
+        let mut header = [[0u8; 32]; 2];
+        let [primary, stream] = &mut header;
+        primary[0] = 0x85;
+        primary[1] = (locators.len() - 1) as u8;
+        primary[4..6].copy_from_slice(&contents.attributes.to_le_bytes());
+        let stamp = self.creation_time();
+        for offset in [8, 12, 16] {
+            primary[offset..offset + 4].copy_from_slice(&stamp.date_time.to_le_bytes());
+        }
+        primary[20..22].fill(stamp.ten_millis);
+        primary[22..25].fill(stamp.utc_offset);
+        stream[0] = 0xc0;
+        // New directories have a FAT chain. Empty files cannot set NoFatChain.
+        stream[1] = 1;
+        stream[3] = contents.name.len() as u8;
+        stream[4..6].copy_from_slice(&name_hash.to_le_bytes());
+        stream[8..16].copy_from_slice(&contents.data_length.to_le_bytes());
+        stream[20..24].copy_from_slice(&contents.first_cluster.to_le_bytes());
+        stream[24..32].copy_from_slice(&contents.data_length.to_le_bytes());
+        self.publish_entry_set(locators, header, contents.name, scratch)
+            .await
+    }
+
+    async fn publish_entry_set(
+        &mut self,
+        slots: &[EntryLocator],
+        mut header: [[u8; 32]; 2],
+        name: &[u16],
+        scratch: &mut Scratch<'_>,
+    ) -> Result<(), Error<D::Error>> {
+        let count = slots.len();
+        let size = usize::from(self.geometry.bytes_per_sector);
+        let mut checksum = entry_set_checksum_step(0, &header[0], true);
+        checksum = entry_set_checksum_step(checksum, &header[1], false);
+        for chunk in name.chunks(15) {
+            checksum = entry_set_checksum_step(checksum, &name_slot(chunk), false);
+        }
+        header[0][2..4].copy_from_slice(&checksum.to_le_bytes());
+        // Write secondaries before publishing the primary. Group slots by sector.
+        let mut end = count;
+        while end != 0 {
+            let lba = slots[end - 1].lba;
             self.device
-                .read_sector(locator.lba, scratch.sector(size))
+                .read_sector(lba, scratch.sector(size))
                 .await
                 .map_err(Error::Device)?;
-            scratch.sector(size)[offset..offset + 32].copy_from_slice(&entry);
+            while end != 0 && slots[end - 1].lba == lba {
+                end -= 1;
+                let pos = usize::from(slots[end].offset);
+                let row = if end < 2 {
+                    header[end]
+                } else {
+                    name_slot(&name[(end - 2) * 15..])
+                };
+                scratch.sector(size)[pos..pos + 32].copy_from_slice(&row);
+            }
             self.device
-                .write_sector(locator.lba, scratch.sector(size))
+                .write_sector(lba, scratch.sector(size))
                 .await
                 .map_err(Error::Device)?;
         }
-        let primary = locators[0];
-        self.device
-            .read_sector(primary.lba, scratch.sector(size))
-            .await
-            .map_err(Error::Device)?;
-        let offset = usize::from(primary.offset);
-        scratch.sector(size)[offset + 2..offset + 4].copy_from_slice(&checksum.to_le_bytes());
-        self.device
-            .write_sector(primary.lba, scratch.sector(size))
-            .await
-            .map_err(Error::Device)
+        Ok(())
     }
 
     async fn upcase_name_hash(
@@ -1171,134 +1370,115 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         wanted: usize,
         scratch: &mut Scratch<'_>,
         workspace: &mut Workspace,
-    ) -> Result<[EntryLocator; 19], Error<D::Error>> {
+    ) -> Result<[EntryLocator; 21], Error<D::Error>> {
         if !(3..=19).contains(&wanted) {
             return Err(Error::Corrupt);
         }
-        let g = self.volume.geometry;
+        let g = self.geometry;
         let size = usize::from(g.bytes_per_sector);
+        let locators = &mut workspace.locators;
+        *locators = [EntryLocator { lba: 0, offset: 0 }; 21];
+        let mut run = 0usize;
+        let mut cluster = directory.first_cluster;
+        let mut remaining = directory.data_length;
+        let mut visited = 0u32;
         loop {
-            let locators = &mut workspace.locators;
-            *locators = [EntryLocator { lba: 0, offset: 0 }; 19];
-            let mut run = 0usize;
-            let mut cluster = directory.first_cluster;
-            let mut remaining = directory.data_length;
-            let mut visited = 0u32;
-            loop {
-                visited = visited.checked_add(1).ok_or(Error::Corrupt)?;
-                if visited > g.cluster_count {
-                    return Err(Error::Corrupt);
-                }
-                let base = g.cluster_lba(cluster).ok_or(Error::Corrupt)?;
-                for sector in 0..g.sectors_per_cluster {
-                    if remaining == 0 && directory.data_length != 0 {
-                        return Err(Error::NoSpace);
-                    }
-                    let lba = base + u64::from(sector);
-                    self.device
-                        .read_sector(lba, scratch.sector(size))
-                        .await
-                        .map_err(Error::Device)?;
-                    let slots = if directory.data_length == 0 {
-                        size / 32
-                    } else {
-                        (::core::cmp::min(size as u64, remaining) as usize) / 32
-                    };
-                    for slot in 0..slots {
-                        if scratch.sector(size)[slot * 32] & 0x80 == 0 {
-                            if run < wanted {
-                                locators[run] = EntryLocator {
-                                    lba,
-                                    offset: (slot * 32) as u16,
-                                };
-                            }
-                            run += 1;
-                            if run == wanted {
-                                return Ok(*locators);
-                            }
-                        } else {
-                            run = 0;
-                        }
-                    }
-                    if directory.data_length != 0 {
-                        remaining = remaining.saturating_sub(size as u64);
-                    }
-                }
-                if directory.no_fat_chain {
+            visited = visited.checked_add(1).ok_or(Error::Corrupt)?;
+            if visited > g.cluster_count {
+                return Err(Error::Corrupt);
+            }
+            let base = g.cluster_lba(cluster).ok_or(Error::Corrupt)?;
+            for sector in 0..g.sectors_per_cluster {
+                if remaining == 0 && directory.data_length != 0 {
                     return Err(Error::NoSpace);
                 }
+                let lba = base + u64::from(sector);
+                self.device
+                    .read_sector(lba, scratch.sector(size))
+                    .await
+                    .map_err(Error::Device)?;
+                let slots = if directory.data_length == 0 {
+                    size / 32
+                } else {
+                    (::core::cmp::min(size as u64, remaining) as usize) / 32
+                };
+                for slot in 0..slots {
+                    if scratch.sector(size)[slot * 32] & 0x80 == 0 {
+                        if run < wanted {
+                            locators[run] = EntryLocator {
+                                lba,
+                                offset: (slot * 32) as u16,
+                            };
+                        }
+                        run += 1;
+                        if run == wanted {
+                            return Ok(*locators);
+                        }
+                    } else {
+                        run = 0;
+                    }
+                }
+                if directory.data_length != 0 {
+                    remaining = remaining.saturating_sub(size as u64);
+                }
+            }
+            if directory.no_fat_chain {
+                if remaining != 0 {
+                    cluster = cluster.checked_add(1).ok_or(Error::Corrupt)?;
+                    continue;
+                }
+            } else {
                 let next = self.next_cluster(cluster, scratch).await?;
-                if next < 0xffff_fff8 {
+                if next != EOC {
                     if next < 2 {
                         return Err(Error::Corrupt);
                     }
                     cluster = next;
                     continue;
                 }
-
-                // Commit in media order: zeroed cluster, allocation metadata,
-                // then directory metadata.  If the final metadata write
-                // fails, the old end marker still hides the linked cluster.
-                let new = self
-                    .allocate_cluster_preferred(
-                        cluster.checked_add(1).ok_or(Error::NoSpace)?,
-                        scratch,
-                    )
-                    .await?;
-                self.set_fat(cluster, new, scratch).await?;
-                let last_lba = base + u64::from(g.sectors_per_cluster - 1);
-                self.device
-                    .read_sector(last_lba, scratch.sector(size))
-                    .await
-                    .map_err(Error::Device)?;
-                for entry in scratch.sector(size).chunks_exact_mut(32) {
-                    if entry[0] == 0 {
-                        entry[0] = 0x80;
-                    }
-                }
-                self.device
-                    .write_sector(last_lba, scratch.sector(size))
-                    .await
-                    .map_err(Error::Device)?;
-                if directory.data_length != 0 {
-                    directory.data_length = directory
-                        .data_length
-                        .checked_add(u64::from(g.bytes_per_cluster()))
-                        .ok_or(Error::NoSpace)?;
-                    let meta = File {
-                        primary: directory.primary.ok_or(Error::Corrupt)?,
-                        stream: directory.stream.ok_or(Error::Corrupt)?,
-                        entry_locs: directory.entry_locs,
-                        entry_count: directory.entry_count,
-                        first_cluster: directory.first_cluster,
-                        data_length: directory.data_length,
-                        valid_length: directory.data_length,
-                        position: 0,
-                        no_fat_chain: false,
-                        cached_cluster_index: None,
-                        cached_cluster: 0,
-                    };
-                    self.update_stream(&meta, scratch).await?;
-                }
-                // A long entry set may begin in the old tail sector and end
-                // in this new cluster.  Its old zero entries were retired
-                // above so directory readers can cross the new FAT link; the
-                // caller immediately overwrites them with the complete set.
-                if run != 0 {
-                    let new_lba = g.cluster_lba(new).ok_or(Error::Corrupt)?;
-                    let needed = wanted - run;
-                    if needed <= size / 32 {
-                        for index in 0..needed {
-                            locators[run + index] = EntryLocator {
-                                lba: new_lba,
-                                offset: (index * 32) as u16,
-                            };
-                        }
-                        return Ok(*locators);
-                    }
-                }
-                break;
             }
+            // exFAT directories are limited to 256 MiB (§6.2).
+            if u64::from(visited + 1) * u64::from(g.bytes_per_cluster()) > 256 * 1024 * 1024 {
+                return Err(Error::NoSpace);
+            }
+            // Commit in media order: zeroed cluster, allocation metadata,
+            // then directory metadata.  If the final metadata write
+            // fails, the old end marker still hides the linked cluster.
+            let new = self
+                .allocate_cluster_preferred(cluster.checked_add(1).ok_or(Error::NoSpace)?, scratch)
+                .await?;
+            if directory.no_fat_chain {
+                for c in directory.first_cluster..cluster {
+                    self.set_fat(c, c + 1, scratch).await?;
+                }
+                directory.no_fat_chain = false;
+            }
+            self.set_fat(cluster, new, scratch).await?;
+            if directory.data_length != 0 {
+                directory.data_length = directory
+                    .data_length
+                    .checked_add(u64::from(g.bytes_per_cluster()))
+                    .ok_or(Error::NoSpace)?;
+                let meta = File {
+                    read_only: false,
+                    primary: directory.primary.ok_or(Error::Corrupt)?,
+                    stream: directory.stream.ok_or(Error::Corrupt)?,
+                    entry_locs: directory.entry_locs,
+                    entry_count: directory.entry_count,
+                    first_cluster: directory.first_cluster,
+                    data_length: directory.data_length,
+                    valid_length: directory.data_length,
+                    position: 0,
+                    no_fat_chain: false,
+                    cached_cluster_index: None,
+                    cached_cluster: 0,
+                };
+                self.update_stream(&meta, scratch).await?;
+            }
+            // Continue the current free run through the zeroed cluster.
+            // The existing end marker stays intact until publication.
+            cluster = new;
+            remaining = u64::from(g.bytes_per_cluster());
         }
     }
 
@@ -1307,11 +1487,17 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         entry: &DirectoryEntry,
         scratch: &mut Scratch<'_>,
     ) -> Result<(), Error<D::Error>> {
-        let size = usize::from(self.volume.geometry.bytes_per_sector);
-        for locator in entry.entry_locs[..usize::from(entry.entry_count)]
-            .iter()
-            .copied()
-        {
+        self.retire_slots(&entry.entry_locs[..usize::from(entry.entry_count)], scratch)
+            .await
+    }
+
+    async fn retire_slots(
+        &mut self,
+        slots: &[EntryLocator],
+        scratch: &mut Scratch<'_>,
+    ) -> Result<(), Error<D::Error>> {
+        let size = usize::from(self.geometry.bytes_per_sector);
+        for &locator in slots {
             let offset = usize::from(locator.offset);
             if offset + 32 > size {
                 return Err(Error::Corrupt);
@@ -1323,7 +1509,11 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
             // Clearing the in-use bit is the exFAT deletion marker. Preserve
             // the remainder for media recovery tools while making the slots
             // immediately reusable by `find_free_entries`.
-            scratch.sector(size)[offset] &= !0x80;
+            if self.is_fat32() {
+                scratch.sector(size)[offset] = 0xe5
+            } else {
+                scratch.sector(size)[offset] &= !0x80;
+            }
             self.device
                 .write_sector(locator.lba, scratch.sector(size))
                 .await
@@ -1332,62 +1522,32 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         Ok(())
     }
 
-    async fn recompute_entry_checksum(
-        &mut self,
-        entry: &DirectoryEntry,
-        scratch: &mut Scratch<'_>,
-    ) -> Result<(), Error<D::Error>> {
-        let size = usize::from(self.volume.geometry.bytes_per_sector);
-        let mut checksum = 0u16;
-        for (entry_index, locator) in entry.entry_locs[..usize::from(entry.entry_count)]
-            .iter()
-            .copied()
-            .enumerate()
-        {
-            self.device
-                .read_sector(locator.lba, scratch.sector(size))
-                .await
-                .map_err(Error::Device)?;
-            let offset = usize::from(locator.offset);
-            checksum = entry_set_checksum_step(
-                checksum,
-                &scratch.sector(size)[offset..offset + 32],
-                entry_index == 0,
-            );
-        }
-        self.device
-            .read_sector(entry.primary.lba, scratch.sector(size))
-            .await
-            .map_err(Error::Device)?;
-        let offset = usize::from(entry.primary.offset);
-        scratch.sector(size)[offset + 2..offset + 4].copy_from_slice(&checksum.to_le_bytes());
-        self.device
-            .write_sector(entry.primary.lba, scratch.sector(size))
-            .await
-            .map_err(Error::Device)
-    }
-
     async fn release_entry_clusters(
         &mut self,
         entry: &DirectoryEntry,
         scratch: &mut Scratch<'_>,
     ) -> Result<(), Error<D::Error>> {
+        if self.is_fat32() {
+            return self.fat32_release(entry.first_cluster, scratch).await;
+        }
         if entry.first_cluster < 2 || entry.data_length == 0 {
             return Ok(());
         }
-        let cluster_bytes = u64::from(self.volume.geometry.bytes_per_cluster());
+        let cluster_bytes = u64::from(self.geometry.bytes_per_cluster());
         let clusters = entry.data_length.div_ceil(cluster_bytes);
         let mut cluster = entry.first_cluster;
         for index in 0..clusters {
-            let next = if entry.no_fat_chain || index + 1 == clusters {
+            let next = if index + 1 == clusters {
                 None
+            } else if entry.no_fat_chain {
+                Some(cluster.checked_add(1).ok_or(Error::Corrupt)?)
             } else {
                 Some(self.next_cluster(cluster, scratch).await?)
             };
             self.set_fat(cluster, 0, scratch).await?;
             self.set_bitmap(cluster, false, scratch).await?;
             if let Some(next) = next {
-                if next < 2 || next >= self.volume.geometry.cluster_count.saturating_add(2) {
+                if next < 2 || next >= self.geometry.cluster_count.saturating_add(2) {
                     return Err(Error::Corrupt);
                 }
                 cluster = next;
@@ -1401,72 +1561,84 @@ impl<D: AsyncBlockDevice> FileSystem<D> {
         file: &File,
         scratch: &mut Scratch<'_>,
     ) -> Result<(), Error<D::Error>> {
+        if self.is_fat32() {
+            return self.vfat_update(file, scratch).await;
+        }
         if file.entry_count < 2 || usize::from(file.entry_count) > file.entry_locs.len() {
             return Err(Error::Corrupt);
         }
-        let size = usize::from(self.volume.geometry.bytes_per_sector);
+        let size = usize::from(self.geometry.bytes_per_sector);
 
-        // The stream extension can be in a different sector (and, for a
-        // FAT-chained directory, even a different cluster) from the primary
-        // entry.  Each locator is therefore updated/read independently using
-        // the caller-owned sector scratch.
-        self.device
-            .read_sector(file.stream.lba, scratch.sector(size))
-            .await
-            .map_err(Error::Device)?;
-        let stream = file.stream.offset as usize;
-        if stream + 32 > size {
-            return Err(Error::Corrupt);
-        }
-        {
-            let sector = scratch.sector(size);
-            sector[stream + 1] = if file.no_fat_chain { 0x03 } else { 0x01 };
-            sector[stream + 8..stream + 16].copy_from_slice(&file.valid_length.to_le_bytes());
-            sector[stream + 20..stream + 24].copy_from_slice(&file.first_cluster.to_le_bytes());
-            sector[stream + 24..stream + 32].copy_from_slice(&file.data_length.to_le_bytes());
-        }
-        self.device
-            .write_sector(file.stream.lba, scratch.sector(size))
-            .await
-            .map_err(Error::Device)?;
-
-        let mut checksum = 0u16;
-        for (entry_index, locator) in file.entry_locs[..usize::from(file.entry_count)]
+        // Build the replacement checksum before writing anything. In the
+        // common single-sector case both fields commit in one sector write.
+        let mut loaded = None;
+        let mut checksum = 0;
+        let mut stream = [0u8; 32];
+        let mut primary = [0u8; 32];
+        let stamp = self.now();
+        let sector = scratch.sector(size);
+        for (index, loc) in file.entry_locs[..usize::from(file.entry_count)]
             .iter()
-            .copied()
             .enumerate()
         {
-            let offset = usize::from(locator.offset);
-            if offset + 32 > size {
-                return Err(Error::Corrupt);
+            if loaded != Some(loc.lba) {
+                self.device
+                    .read_sector(loc.lba, sector)
+                    .await
+                    .map_err(Error::Device)?;
+                loaded = Some(loc.lba);
             }
+            let offset = usize::from(loc.offset);
+            let row = sector.get(offset..offset + 32).ok_or(Error::Corrupt)?;
+            let data = match index {
+                0 if row[0] != 0x85 || usize::from(row[1]) + 1 != usize::from(file.entry_count) => {
+                    return Err(Error::Corrupt);
+                }
+                0 => {
+                    primary.copy_from_slice(row);
+                    if let Some(time) = stamp {
+                        crate::rtc::modified(&mut primary, time);
+                    }
+                    &primary[..]
+                }
+                1 => {
+                    if row[0] != 0xc0 {
+                        return Err(Error::Corrupt);
+                    }
+                    stream.copy_from_slice(row);
+                    stream[1] = if file.no_fat_chain { 3 } else { 1 };
+                    stream[8..16].copy_from_slice(&file.valid_length.to_le_bytes());
+                    stream[20..24].copy_from_slice(&file.first_cluster.to_le_bytes());
+                    stream[24..32].copy_from_slice(&file.data_length.to_le_bytes());
+                    &stream[..]
+                }
+                _ => row,
+            };
+            checksum = entry_set_checksum_step(checksum, data, index == 0);
+        }
+        if loaded != Some(file.stream.lba) {
             self.device
-                .read_sector(locator.lba, scratch.sector(size))
+                .read_sector(file.stream.lba, sector)
                 .await
                 .map_err(Error::Device)?;
-            for (byte_index, byte) in scratch.sector(size)[offset..offset + 32]
-                .iter()
-                .copied()
-                .enumerate()
-            {
-                if entry_index == 0 && matches!(byte_index, 2 | 3) {
-                    continue;
-                }
-                checksum = checksum.rotate_right(1).wrapping_add(u16::from(byte));
-            }
         }
-
-        self.device
-            .read_sector(file.primary.lba, scratch.sector(size))
-            .await
-            .map_err(Error::Device)?;
-        let primary = usize::from(file.primary.offset);
-        if primary + 32 > size {
-            return Err(Error::Corrupt);
+        let offset = usize::from(file.stream.offset);
+        sector[offset..offset + 32].copy_from_slice(&stream);
+        if file.stream.lba != file.primary.lba {
+            self.device
+                .write_sector(file.stream.lba, sector)
+                .await
+                .map_err(Error::Device)?;
+            self.device
+                .read_sector(file.primary.lba, sector)
+                .await
+                .map_err(Error::Device)?;
         }
-        scratch.sector(size)[primary + 2..primary + 4].copy_from_slice(&checksum.to_le_bytes());
+        let offset = usize::from(file.primary.offset);
+        primary[2..4].copy_from_slice(&checksum.to_le_bytes());
+        sector[offset..offset + 32].copy_from_slice(&primary);
         self.device
-            .write_sector(file.primary.lba, scratch.sector(size))
+            .write_sector(file.primary.lba, sector)
             .await
             .map_err(Error::Device)
     }

@@ -1,4 +1,4 @@
-/// A discovered exFAT partition extent.
+/// A discovered filesystem partition extent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Partition {
     /// First sector of the partition.
@@ -45,9 +45,9 @@ pub struct Geometry {
     pub fat_offset: u32,
     /// FAT length in sectors.
     pub fat_length: u32,
-    /// Number of FAT/Allocation-Bitmap pairs present (one or two).
+    /// Number of file allocation tables (one or two).
     pub number_of_fats: u8,
-    /// Index of the FAT selected by the volume's `ActiveFat` flag.
+    /// FAT selected for chain traversal.
     pub active_fat: u8,
     /// Cluster heap start, relative to partition start.
     pub cluster_heap_offset: u32,
@@ -61,7 +61,7 @@ impl Geometry {
     pub fn bytes_per_cluster(&self) -> u32 {
         u32::from(self.bytes_per_sector) * self.sectors_per_cluster
     }
-    /// Translate a valid exFAT cluster number to its first sector.
+    /// Translate a valid cluster number to its first sector.
     pub fn cluster_lba(&self, cluster: u32) -> Option<u64> {
         if !(2..self.cluster_count.saturating_add(2)).contains(&cluster) {
             return None;
@@ -74,6 +74,11 @@ impl Geometry {
     }
 
     pub(crate) fn fat_lba_for_byte(&self, byte: u64) -> Option<u64> {
+        if self.active_fat >= self.number_of_fats
+            || byte >= u64::from(self.fat_length) * u64::from(self.bytes_per_sector)
+        {
+            return None;
+        }
         let active = u64::from(self.active_fat);
         let fat_start = self
             .partition

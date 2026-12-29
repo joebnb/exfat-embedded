@@ -4,12 +4,21 @@ version = "0.1.4"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Allocation-free, no_std exFAT filesystem primitives"
+description = "Allocation-free, no_std exFAT and FAT32 filesystem primitives"
 repository = "https://github.com/joebnb/exfat-embedded"
-keywords = ["exfat", "filesystem", "embedded", "no-std"]
+keywords = ["exfat", "fat32", "filesystem", "embedded", "no-std"]
 categories = ["embedded", "no-std", "filesystem"]
 
 [features]
 default = []
+blocking = []
+cache = []
+transaction = []
+vfs = []
+embedded-io = ["dep:embedded-io-async"]
 
 [dependencies]
+embedded-io-async = { version = "0.7", default-features = false, optional = true }
+
+[package.metadata.docs.rs]
+all-features = true

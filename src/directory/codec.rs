@@ -2,17 +2,24 @@
 
 use crate::Error;
 
-pub(crate) fn utf8_to_utf16<E>(name: &str, out: &mut [u16; 255]) -> Result<usize, Error<E>> {
+pub(crate) fn validate_name<E>(name: &str) -> Result<(), Error<E>> {
     if name.is_empty()
         || name == "."
         || name == ".."
         || name
             .as_bytes()
             .iter()
-            .any(|b| *b == 0 || *b == b'/' || *b == b'\\')
+            .any(|b| *b < 32 || br#""*/:<>?\|"#.contains(b))
     {
         return Err(Error::InvalidPath);
     }
+    if name.len() > 255 && name.encode_utf16().count() > 255 {
+        return Err(Error::NameTooLong);
+    }
+    Ok(())
+}
+pub(crate) fn utf8_to_utf16<E>(name: &str, out: &mut [u16; 255]) -> Result<usize, Error<E>> {
+    validate_name(name)?;
     let mut written = 0usize;
     for ch in name.chars() {
         let mut pair = [0u16; 2];
