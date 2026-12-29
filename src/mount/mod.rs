@@ -202,7 +202,7 @@ async fn discover_root_system_entries<D: AsyncBlockDevice>(
     let mut label = VolumeLabel::EMPTY;
     let mut cluster = geometry.root_cluster;
     let mut visited = 0u32;
-    loop {
+    'scan: loop {
         visited = visited.checked_add(1).ok_or(Error::Corrupt)?;
         if visited > geometry.cluster_count {
             return Err(Error::Corrupt);
@@ -215,12 +215,7 @@ async fn discover_root_system_entries<D: AsyncBlockDevice>(
                 .map_err(Error::Device)?;
             for entry in scratch.sector(sector_size).chunks_exact(32) {
                 match entry[0] {
-                    0x00 => {
-                        return bitmap
-                            .zip(upcase)
-                            .map(|(b, u)| (b, u, label))
-                            .ok_or(Error::Corrupt);
-                    }
+                    0x00 => break 'scan,
                     0x81 => {
                         if entry[1] & !1 != 0 {
                             return Err(Error::Corrupt);
@@ -265,10 +260,15 @@ async fn discover_root_system_entries<D: AsyncBlockDevice>(
         }
         let (next_cluster, _, _) = next_cluster_on(device, geometry, cluster, scratch).await?;
         cluster = next_cluster;
+        // A full root directory has no spare slot for a 0x00 end marker.
         if cluster >= 0xffff_fff8 {
-            return Err(Error::Corrupt);
+            break;
         }
     }
+    bitmap
+        .zip(upcase)
+        .map(|(b, u)| (b, u, label))
+        .ok_or(Error::Corrupt)
 }
 
 async fn next_cluster_on<D: AsyncBlockDevice>(

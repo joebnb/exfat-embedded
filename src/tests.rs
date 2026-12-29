@@ -764,6 +764,28 @@ fn mount_uses_active_second_fat_for_the_root_chain() {
             .unwrap();
         assert_eq!(volume.geometry().active_fat, 1);
         assert_eq!(volume.allocation_bitmap().first_cluster, 6);
+
+        // Fill the rest of the last cluster with deleted entries and a final
+        // volume label. There is no room for a 0x00 end-of-directory marker.
+        for entry in device.0[29][96..].chunks_exact_mut(32) {
+            entry[0] = 0x05;
+        }
+        device.0[29][480..484].copy_from_slice(&[0x83, 1, b'X', 0]);
+        let volume = Volume::mount(&mut device, &mut Scratch::new(&mut scratch))
+            .await
+            .unwrap();
+        assert_eq!(volume.label().utf16(), &[u16::from(b'X')]);
+        assert_eq!(volume.allocation_bitmap().first_cluster, 6);
+
+        // EOC still requires the active bitmap and the UpCase table.
+        for offset in [32, 64] {
+            device.0[29][offset] &= 0x7f;
+            assert!(matches!(
+                Volume::mount(&mut device, &mut Scratch::new(&mut scratch)).await,
+                Err(Error::RootDirectoryCorrupt)
+            ));
+            device.0[29][offset] |= 0x80;
+        }
     });
 }
 
