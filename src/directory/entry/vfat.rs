@@ -95,7 +95,12 @@ impl LongName {
         if b[11] & 8 != 0 || b[0] == b'.' {
             return false;
         }
-        let len = e.name.iter().position(|&u| u == 0).unwrap_or(255);
+        // VFAT omits the terminator when the name fills the last 13-unit slot.
+        let capacity = (usize::from(chain.count) * 13).min(255);
+        let len = e.name[..capacity]
+            .iter()
+            .position(|&u| u == 0)
+            .unwrap_or(capacity);
         let long = chain.count != 0
             && chain.left == 0
             && chain.sum == checksum(&b[..11])

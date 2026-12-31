@@ -2329,3 +2329,21 @@ fn interrupted_replacement_never_frees_the_visible_chain() {
 }
 
 mod extensions;
+
+#[test]
+fn fat32_full_long_name_slots() {
+    block_on_ready(async {
+        let mut dev = Mem(::std::vec![[0;512];70001]);
+        let mut buf = [0; 512];
+        let s = &mut Scratch::new(&mut buf);
+        quick_format(&mut dev, s, FileSystemType::Fat32, |_, _| {}).await.unwrap();
+        let mut fs = FileSystem::mount(dev, s).await.unwrap();
+        // No terminator is stored when the last VFAT name slot is full.
+        for units in [13, 26, 247] {
+            let name = "a".repeat(units);
+            fs.create_new(&name, s).await.unwrap();
+            assert_eq!(fs.lookup(&name, s).await.unwrap().name_utf16().len(), units);
+            fs.remove(&name, s).await.unwrap();
+        }
+    });
+}
